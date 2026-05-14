@@ -25,7 +25,44 @@ import { validateActionsSafe } from './validation';
 import {
   Loader2, AlertCircle, Trash2, ArrowUp, ChevronDown, ChevronRight,
   Eye, Map, BarChart2, Layers, Move, AlignLeft, ZoomIn, Grid,
+  LayoutDashboard, GitBranch, TrendingUp, PieChart, X,
 } from 'lucide-react';
+
+// ─── Analysis Flow Config ─────────────────────────────────────────────────────
+const FLOW_CONFIGS = [
+  {
+    id: 'dashboard',
+    icon: <LayoutDashboard className="w-4 h-4" />,
+    heading: 'Detailed Dashboard',
+    description: 'Full multi-chart dashboard from your objective',
+    placeholder: 'Describe a business objective or area to explore...',
+    endpoint: 'unified-agent',
+  },
+  {
+    id: 'correlation',
+    icon: <GitBranch className="w-4 h-4" />,
+    heading: 'Correlation Analysis',
+    description: 'Investigate why a metric is changing — ranked drivers and correlates',
+    placeholder: 'Why is my revenue dropping? What\'s driving churn?',
+    endpoint: 'analysis-path',
+  },
+  {
+    id: 'trend',
+    icon: <TrendingUp className="w-4 h-4" />,
+    heading: 'Trend & Seasonality',
+    description: 'How is a metric moving over time? Spot patterns and cycles',
+    placeholder: 'How has sales volume changed over the past year?',
+    endpoint: 'analysis-path',
+  },
+  {
+    id: 'pareto',
+    icon: <PieChart className="w-4 h-4" />,
+    heading: 'Pareto / Segmentation',
+    description: 'Which 20% of segments drive 80% of the result?',
+    placeholder: 'Which products / regions drive most of our revenue?',
+    endpoint: 'analysis-path',
+  },
+];
 
 // ─── Session ID ───────────────────────────────────────────────────────────────
 function generateSessionId() {
@@ -238,6 +275,35 @@ function AnalysisEntry({ analysis, index }) {
   );
 }
 
+/** Compact result bubble for Analysis Path mode — shows narrative + step list */
+function AnalysisPathResultBubble({ message }) {
+  return (
+    <div className="flex items-start">
+      <div className="flex-1">
+        <div className="bg-violet-50 border border-violet-200 rounded-lg p-3 mb-2">
+          <p className="text-[11px] font-semibold text-violet-700 mb-1 uppercase tracking-wide">Analysis Path</p>
+          <p className="text-sm text-violet-900 leading-relaxed">{message.content}</p>
+        </div>
+        {message.steps?.length > 0 && (
+          <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 mb-1">
+            <p className="text-[10px] font-medium text-gray-500 mb-1.5">Steps placed on canvas:</p>
+            <ol className="space-y-1">
+              {message.steps.map((s, i) => (
+                <li key={i} className="flex items-center gap-2 text-xs text-gray-700">
+                  <span className="w-4 h-4 rounded-full bg-violet-100 text-violet-700 text-[10px] flex items-center justify-center font-bold shrink-0">{i + 1}</span>
+                  <span className="font-medium">{s.title}</span>
+                  <span className="text-gray-400 text-[10px] capitalize">{s.step_type?.replace(/_/g, ' ')}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+        <p className="text-[10px] text-gray-400 mt-1">{message.timestamp?.toLocaleTimeString()}</p>
+      </div>
+    </div>
+  );
+}
+
 /** Rich result bubble for Unified mode — shows summary + per-analysis detail + Python code */
 function UnifiedResultBubble({ message }) {
   const [analysesOpen, setAnalysesOpen] = useState(true);
@@ -359,6 +425,10 @@ function MessageBubble({ message, onAddToCanvas }) {
   }
 
   if (isAgent) {
+    // Analysis Path mode gets its own step-list bubble
+    if (message.mode === 'analysis_path' && message.steps?.length) {
+      return <AnalysisPathResultBubble message={message} />;
+    }
     // Unified mode gets its own rich bubble showing per-analysis detail + Python code
     if (message.mode === 'unified' && message.analyses_detail?.length) {
       return <UnifiedResultBubble message={message} />;
@@ -444,18 +514,21 @@ export function AgentSidebarPanel({
   setAskMessages,
   unifiedMessages,
   setUnifiedMessages,
+  analysisPathMessages,
+  setAnalysisPathMessages,
   onTokenUsage,
   canvasContext,
   confirmedRelationships,
 }) {
-  const { selectedModel } = useConfig();
+  const { selectedModel, gemmaModel } = useConfig();
 
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [error, setError] = useState(null);
   const [mode, setMode] = useState('canvas');
-  const [analysisType, setAnalysisType] = useState('detailed');
+  const [selectedFlow, setSelectedFlow] = useState('dashboard');
+  const [flowPickerOpen, setFlowPickerOpen] = useState(false);
   const [executionProgress, setExecutionProgress] = useState(null);
   const [viewportCtx, setViewportCtx] = useState(null);
 
@@ -464,9 +537,17 @@ export function AgentSidebarPanel({
   const abortRef = useRef(null);
   const textareaRef = useRef(null);
 
-  const currentMessages = mode === 'canvas' ? canvasMessages : mode === 'ask' ? askMessages : (unifiedMessages ?? []);
+  const currentMessages =
+    mode === 'canvas' ? canvasMessages :
+    mode === 'ask'    ? askMessages :
+    mode === 'unified' ? (unifiedMessages ?? []) :
+    canvasMessages;
 
-  const setCurrentMessages = mode === 'canvas' ? setCanvasMessages : mode === 'ask' ? setAskMessages : (setUnifiedMessages ?? (() => {}));
+  const setCurrentMessages =
+    mode === 'canvas' ? setCanvasMessages :
+    mode === 'ask'    ? setAskMessages :
+    mode === 'unified' ? (setUnifiedMessages ?? (() => {})) :
+    setCanvasMessages;
 
   // Auto-scroll
   useEffect(() => {
@@ -501,7 +582,7 @@ export function AgentSidebarPanel({
   // ── Clear conversation ────────────────────────────────────────────────────
   const handleClear = useCallback(() => {
     if (!currentMessages.length) return;
-    const label = mode === 'canvas' ? 'Canvas' : mode === 'ask' ? 'Ask' : 'Unified';
+    const label = mode === 'canvas' ? 'Create' : mode === 'ask' ? 'Ask' : mode === 'analysis_path' ? 'Analysis Path' : 'Analyze';
     if (!window.confirm(`Clear ${label} conversation? This cannot be undone.`)) return;
     setCurrentMessages([]);
     setError(null);
@@ -524,7 +605,6 @@ export function AgentSidebarPanel({
     setError(null);
     setLoading(true);
     setStreamingText('');
-
     if (canvasContext?.trackAIUsed) canvasContext.trackAIUsed();
 
     setCurrentMessages(prev => [...prev, { type: 'user', content: userMessage, timestamp: new Date(), mode }]);
@@ -579,13 +659,15 @@ export function AgentSidebarPanel({
       dataset_id: datasetId,
       api_key: apiKey,
       model: selectedModel,
+      gemma_model: gemmaModel || undefined,
       mode,
-      analysis_type: analysisType,
+      analysis_type: 'detailed',
       session_id: sessionIdRef.current,
       conversation_history: recentHistory,
       confirmed_relationships: confirmedRelationships && confirmedRelationships.length > 0
         ? confirmedRelationships
         : undefined,
+      ...(mode === 'unified' && selectedFlow !== 'dashboard' ? { flow_type: selectedFlow } : {}),
     });
 
     // ── SSE streaming via /agent-stream ────────────────────────────────────
@@ -593,9 +675,13 @@ export function AgentSidebarPanel({
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const endpoint = mode === 'unified'
-        ? `${canvasContext.API}/unified-agent`
-        : `${canvasContext.API}/agent-stream`;
+      const activeFlowConfig = FLOW_CONFIGS.find(f => f.id === selectedFlow) || FLOW_CONFIGS[0];
+      const endpoint =
+        mode === 'unified' && activeFlowConfig.endpoint !== 'unified-agent'
+          ? `${canvasContext.API}/${activeFlowConfig.endpoint}` :
+        mode === 'unified'
+          ? `${canvasContext.API}/unified-agent` :
+        `${canvasContext.API}/agent-stream`;
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -614,6 +700,7 @@ export function AgentSidebarPanel({
       let accumulated = '';
       let parsedActions = null;
       let donePayload = null;
+      let agenticRedirected = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -623,11 +710,12 @@ export function AgentSidebarPanel({
         const lines = buffer.split('\n');
         buffer = lines.pop(); // keep incomplete last line
 
+        let currentEventType = null;
         for (const line of lines) {
-          if (line.startsWith('event: token')) continue;
-          if (line.startsWith('event: actions')) continue;
-          if (line.startsWith('event: done')) continue;
-          if (line.startsWith('event: error')) continue;
+          if (line.startsWith('event: ')) {
+            currentEventType = line.slice(7).trim();
+            continue;
+          }
 
           if (line.startsWith('data: ')) {
             const rawData = line.slice(6).trim();
@@ -636,8 +724,108 @@ export function AgentSidebarPanel({
             try {
               payload = JSON.parse(rawData);
             } catch (_) {
-              continue; // genuinely malformed SSE line — skip
+              continue;
             }
+
+            if (currentEventType === 'redirect') {
+              reader.cancel();
+
+              if (payload.endpoint === 'agentic-analyze') {
+                // ── Inline agentic stream: execute each actions batch on arrival ──
+                agenticRedirected = true;
+                const agCtrl = new AbortController();
+                abortRef.current = agCtrl;
+                const agRes = await fetch(`${canvasContext.API}/agentic-analyze`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body,
+                  signal: agCtrl.signal,
+                });
+                if (agRes.ok) {
+                  const agReader = agRes.body.getReader();
+                  let agBuf = '';
+                  let agAcc = '';
+                  const agActions = [];
+                  let agEvent = null;
+                  while (true) {
+                    const { done: agDone, value: agVal } = await agReader.read();
+                    if (agDone) break;
+                    agBuf += decoder.decode(agVal, { stream: true });
+                    const agLines = agBuf.split('\n');
+                    agBuf = agLines.pop();
+                    for (const agLine of agLines) {
+                      if (agLine.startsWith('event: ')) { agEvent = agLine.slice(7).trim(); continue; }
+                      if (agLine.startsWith('data: ')) {
+                        const agRaw = agLine.slice(6).trim();
+                        if (!agRaw) continue;
+                        let agPl;
+                        try { agPl = JSON.parse(agRaw); } catch (_) { continue; }
+                        if (agPl.text !== undefined) { agAcc += agPl.text; setStreamingText(agAcc); }
+                        if (agPl.session_id !== undefined) { donePayload = agPl; sessionIdRef.current = agPl.session_id; }
+                        if (agPl.error) throw new Error(agPl.error);
+                        if (agEvent === 'actions' && agPl.actions) {
+                          agActions.push(...agPl.actions);
+                        }
+                      }
+                    }
+                  }
+                  setStreamingText('');
+                  for (const action of agActions) {
+                    const val = validateActionsSafe({ actions: [action], reasoning: '' });
+                    if (val.success) {
+                      await executeActions([action], { ...canvasContext, datasetId, currentQuery: 'agentic', mode: 'agentic' });
+                    }
+                  }
+                  setCurrentMessages(prev => [...prev, {
+                    type: 'agent', content: agAcc,
+                    actions: agActions, results: [],
+                    analyses_detail: agActions.find(a => a.type === 'create_dashboard')?.analyses_detail || [],
+                    steps: agActions.find(a => a.type === 'create_analysis_path')?.steps || [],
+                    timestamp: new Date(), mode: 'agentic',
+                  }]);
+                  accumulated = agAcc;
+                }
+                break;
+              }
+
+              // ── Redirect to /unified-agent ──
+              const redirectEndpoint = `${canvasContext.API}/${payload.endpoint}`;
+              const redirectController = new AbortController();
+              abortRef.current = redirectController;
+              const redirectResponse = await fetch(redirectEndpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body,
+                signal: redirectController.signal,
+              });
+              if (redirectResponse.ok) {
+                const redirectReader = redirectResponse.body.getReader();
+                let rBuf = '';
+                while (true) {
+                  const { done: rDone, value: rVal } = await redirectReader.read();
+                  if (rDone) break;
+                  rBuf += decoder.decode(rVal, { stream: true });
+                  const rLines = rBuf.split('\n');
+                  rBuf = rLines.pop();
+                  let rEventType = null;
+                  for (const rLine of rLines) {
+                    if (rLine.startsWith('event: ')) { rEventType = rLine.slice(7).trim(); continue; }
+                    if (rLine.startsWith('data: ')) {
+                      const rRaw = rLine.slice(6).trim();
+                      if (!rRaw) continue;
+                      let rPayload;
+                      try { rPayload = JSON.parse(rRaw); } catch (_) { continue; }
+                      if (rPayload.text !== undefined) { accumulated += rPayload.text; setStreamingText(accumulated); }
+                      if (rPayload.actions !== undefined) parsedActions = rPayload;
+                      if (rPayload.session_id !== undefined) { donePayload = rPayload; sessionIdRef.current = rPayload.session_id; }
+                      if (rPayload.error) throw new Error(rPayload.error);
+                    }
+                  }
+                }
+              }
+              break; // stop reading original stream
+            }
+
             if (payload.text !== undefined) {
               accumulated += payload.text;
               setStreamingText(accumulated);
@@ -649,7 +837,6 @@ export function AgentSidebarPanel({
               donePayload = payload;
               sessionIdRef.current = payload.session_id;
             }
-            // Error events from backend — propagate correctly (not swallowed by JSON catch)
             if (payload.error) {
               throw new Error(payload.error);
             }
@@ -664,6 +851,8 @@ export function AgentSidebarPanel({
         const outputCost = ((usage.outputTokens || 0) / 1e6) * 0.30;
         onTokenUsage({ ...usage, estimatedCost: inputCost + outputCost });
       }
+
+      if (agenticRedirected) return; // message already built inline above
 
       if (!parsedActions) throw new Error('No actions received from stream');
 
@@ -698,7 +887,6 @@ export function AgentSidebarPanel({
         setExecutionProgress({ current: 0, total: validated.actions.length, currentAction: 'Executing actions...' });
       }
 
-      // If the backend pre-joined datasets, use the merged dataset ID for chart creation
       const effectiveDatasetId = parsedActions.merged_dataset_id || datasetId;
       const mergeInfoCanvas = parsedActions.merge_info || null;
 
@@ -727,12 +915,15 @@ export function AgentSidebarPanel({
         results.filter(r => !r.success).forEach(r => { content += `\n• ${r.message}`; });
       }
 
+      // For analysis_path mode, attach step metadata for the result bubble
+      const firstAction = validated.actions[0] || {};
       setCurrentMessages(prev => [...prev, {
         type:             'agent',
         content:          content || accumulated,
         actions:          validated.actions,
         results,
-        analyses_detail:  validated.actions[0]?.analyses_detail || [],
+        analyses_detail:  firstAction.analyses_detail || [],
+        steps:            firstAction.steps || [],               // analysis_path steps
         timestamp:        new Date(),
         mode,
       }]);
@@ -811,12 +1002,12 @@ export function AgentSidebarPanel({
       setStreamingText('');
       setExecutionProgress(null);
     }
-  }, [input, loading, mode, datasetId, apiKey, canvasContext, currentMessages, viewportCtx, analysisType, onTokenUsage, setCurrentMessages]);
+  }, [input, loading, mode, selectedFlow, datasetId, apiKey, canvasContext, currentMessages, viewportCtx, onTokenUsage, setCurrentMessages]);
 
   // ── Empty state prompts ───────────────────────────────────────────────────
   const emptyState = {
     canvas: {
-      icon: '📊', title: 'Canvas Mode',
+      icon: '📊', title: 'Create',
       subtitle: 'Create charts, shapes, and insights',
       examples: [
         'Show me revenue by region',
@@ -833,39 +1024,98 @@ export function AgentSidebarPanel({
       examples: ['Which products have the highest margin?', 'What is the average revenue?', 'Find outliers in the data'],
     },
     unified: {
-      icon: '✦', title: 'Unified Analysis',
-      subtitle: 'Describe a business objective — AI will select the right data, run the analysis, and build the full dashboard',
+      icon: '🔍', title: 'Deep Analysis',
+      subtitle: 'Get a full dashboard or step-by-step investigation — AI decides which based on your question',
       examples: [
         'Help me understand what is driving revenue',
         'Give me a complete overview of sales performance',
+        'Why is my revenue dropping?',
+        'What is causing customer churn to rise?',
         'What should I focus on to improve profitability?',
-        'Analyse customer behaviour across all my data',
       ],
     },
   };
-  const empty = emptyState[mode];
+  const empty = emptyState[mode] || emptyState.canvas;
 
   return (
     <div className="flex flex-col h-full bg-white">
       {/* ── Header ─────────────────────────────────────────────────────────── */}
       <div className="p-3 border-b border-gray-200">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 border border-gray-200 rounded-lg p-0.5">
-            {[
-              { id: 'canvas',  label: 'Canvas',  color: 'bg-purple-600' },
-              { id: 'ask',     label: 'Ask',     color: 'bg-blue-600'   },
-              { id: 'unified', label: 'Unified', color: 'bg-teal-600'   },
-            ].map(({ id: m, label, color }) => (
-              <button
-                key={m}
-                onClick={() => setMode(m)}
-                className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${
-                  mode === m ? `${color} text-white` : 'text-gray-600 hover:bg-gray-100'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+          <div className="flex flex-col gap-1.5 w-full">
+            <div className="flex items-center gap-1 border border-gray-200 rounded-lg p-0.5 flex-wrap">
+              {[
+                { id: 'canvas',  label: 'Create',  color: 'bg-purple-600', title: 'Create and manipulate charts, shapes, and layout on the canvas' },
+                { id: 'ask',     label: 'Ask',     color: 'bg-blue-600',   title: 'Get factual answers from your data' },
+                { id: 'unified', label: 'Analyze', color: 'bg-teal-600',   title: 'Deep analysis — dashboard or investigation' },
+              ].map(({ id: m, label, color, title }) => (
+                <button
+                  key={m}
+                  onClick={() => { setMode(m); }}
+                  title={title}
+                  className={`px-2.5 py-1.5 rounded text-xs font-medium transition-colors ${
+                    mode === m ? `${color} text-white` : 'text-gray-600 hover:bg-gray-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {/* Flow picker — shown only in Analyze (unified) mode */}
+            {mode === 'unified' && (() => {
+              const activeFlow = FLOW_CONFIGS.find(f => f.id === selectedFlow) || FLOW_CONFIGS[0];
+              return (
+                <div className="relative">
+                  {/* Collapsed summary bar */}
+                  <button
+                    onClick={() => setFlowPickerOpen(o => !o)}
+                    className="w-full flex items-center gap-2 px-3 py-2 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg text-xs font-medium text-teal-800 transition-colors"
+                  >
+                    <span className="text-teal-600">{activeFlow.icon}</span>
+                    <span className="flex-1 text-left">{activeFlow.heading}</span>
+                    <ChevronDown className={`w-3.5 h-3.5 text-teal-500 transition-transform ${flowPickerOpen ? 'rotate-180' : ''}`} />
+                  </button>
+
+                  {/* Dropdown */}
+                  {flowPickerOpen && (
+                    <div className="absolute top-full left-0 right-0 z-50 mt-1 bg-white border border-gray-200 rounded-xl shadow-lg overflow-hidden">
+                      <div className="flex items-center justify-between px-3 py-2 border-b border-gray-100">
+                        <span className="text-xs font-semibold text-gray-600">Select analysis type</span>
+                        <button onClick={() => setFlowPickerOpen(false)} className="p-0.5 text-gray-400 hover:text-gray-600 rounded">
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="p-1.5 space-y-1">
+                        {FLOW_CONFIGS.map(flow => (
+                          <button
+                            key={flow.id}
+                            onClick={() => { setSelectedFlow(flow.id); setFlowPickerOpen(false); }}
+                            className={`w-full flex items-start gap-3 px-3 py-2.5 rounded-lg text-left transition-colors ${
+                              selectedFlow === flow.id
+                                ? 'bg-teal-50 border border-teal-200'
+                                : 'hover:bg-gray-50 border border-transparent'
+                            }`}
+                          >
+                            <span className={`mt-0.5 shrink-0 ${selectedFlow === flow.id ? 'text-teal-600' : 'text-gray-400'}`}>
+                              {flow.icon}
+                            </span>
+                            <div className="min-w-0">
+                              <p className={`text-xs font-medium ${selectedFlow === flow.id ? 'text-teal-800' : 'text-gray-800'}`}>
+                                {flow.heading}
+                              </p>
+                              <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">{flow.description}</p>
+                            </div>
+                            {selectedFlow === flow.id && (
+                              <span className="ml-auto shrink-0 w-2 h-2 rounded-full bg-teal-500 mt-1.5" />
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
           {currentMessages.length > 0 && (
             <button
@@ -886,18 +1136,20 @@ export function AgentSidebarPanel({
             <p className="text-3xl mb-2">{empty.icon}</p>
             <p className="text-sm font-semibold text-gray-800 mb-1">{empty.title}</p>
             <p className="text-xs text-gray-500 mb-5">{empty.subtitle}</p>
-            <div className="text-left space-y-1.5">
-              <p className="text-xs font-medium text-gray-600">Try asking:</p>
-              {empty.examples.map((ex, i) => (
-                <button
-                  key={i}
-                  className="block w-full text-left text-xs text-gray-600 bg-gray-50 hover:bg-gray-100 rounded-lg px-3 py-2 transition-colors"
-                  onClick={() => { setInput(ex); textareaRef.current?.focus(); }}
-                >
-                  {ex}
-                </button>
-              ))}
-            </div>
+            {empty.examples.length > 0 && (
+              <div className="text-left space-y-1.5">
+                <p className="text-xs font-medium text-gray-600">Try asking:</p>
+                {empty.examples.map((ex, i) => (
+                  <button
+                    key={i}
+                    className="block w-full text-left text-xs text-gray-600 bg-gray-50 hover:bg-gray-100 rounded-lg px-3 py-2 transition-colors"
+                    onClick={() => { setInput(ex); textareaRef.current?.focus(); }}
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -945,25 +1197,6 @@ export function AgentSidebarPanel({
       {/* ── Context Chips ──────────────────────────────────────────────────── */}
       <ContextChips viewportCtx={viewportCtx} canvasContext={canvasContext} />
 
-      {/* ── Ask mode sub-toggle ────────────────────────────────────────────── */}
-      {mode === 'ask' && (
-        <div className="px-3 pb-1">
-          <div className="flex items-center gap-1 border border-gray-200 rounded-lg p-0.5 w-fit">
-            {['raw', 'detailed'].map(at => (
-              <button
-                key={at}
-                onClick={() => setAnalysisType(at)}
-                className={`px-2.5 py-1 rounded text-[10px] font-medium transition-colors capitalize ${
-                  analysisType === at ? 'bg-blue-600 text-white' : 'text-gray-500 hover:bg-gray-100'
-                }`}
-              >
-                {at === 'raw' ? 'Raw' : 'Detailed'} Analysis
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* ── Input ──────────────────────────────────────────────────────────── */}
       <div className="p-3 border-t border-gray-200">
         <form onSubmit={handleSubmit}>
@@ -980,11 +1213,10 @@ export function AgentSidebarPanel({
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSubmit(e); }
               }}
               placeholder={
-                mode === 'canvas'
-                  ? 'Create charts, draw shapes, move or align elements...'
-                  : mode === 'unified'
-                  ? 'Describe your objective or question...'
-                  : 'Ask a question about your data...'
+                mode === 'canvas'  ? 'Create charts, draw shapes, move or align elements...' :
+                mode === 'unified' ? (FLOW_CONFIGS.find(f => f.id === selectedFlow)?.placeholder ?? 'Ask anything — why, what, overview...') :
+                mode === 'ask'     ? 'Ask a question about your data...' :
+                'Describe what you want...'
               }
               className="w-full px-4 py-3 pr-12 bg-transparent resize-none rounded-2xl focus:outline-none text-sm"
               rows={1}

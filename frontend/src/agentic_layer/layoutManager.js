@@ -696,6 +696,107 @@ export class LayoutManager {
 }
 
 /**
+ * Arrange steps in a left-to-right analysis flow for the Analysis Path feature.
+ *
+ * Layout:
+ *   - Narrative header textbox spans full width above all steps (returned as first element)
+ *   - Steps are placed left-to-right at STEP_STRIDE px intervals
+ *   - KPI cards (metric_summary) are 320×160; chart cards are 680×380; insight cards are 380×200
+ *   - Returns connector metadata (fromId/toId) so the caller can emit arrows
+ *
+ * @param {string} narrative    - The framing sentence for the header card
+ * @param {Array}  steps        - Step objects: { step_id, step_type, title, ... }
+ * @param {Object} anchor       - { x, y } viewport anchor from getViewportCenter()
+ * @returns {{ header: Object, arranged: Array, connectors: Array }}
+ *   header    — textbox node spec for the narrative header
+ *   arranged  — step node specs with { id, type, position, size, data }
+ *   connectors — [{ fromId, toId }, ...] pairs for arrow creation
+ */
+export function arrangeAnalysisFlow(narrative, steps, anchor) {
+  // Natural per-type widths — heights will all be normalised to UNIFORM_H
+  const CARD_GAP      = 60;    // horizontal gap between card right-edge and next card left-edge
+  const HEADER_H      = 70;
+  const HEADER_GAP    = 40;    // vertical gap between header and step row
+  const UNIFORM_H     = 380;   // all cards share this height so arrows stay horizontal
+
+  const CHART_TYPES = ['dimension_breakdown', 'time_comparison', 'driver_analysis'];
+
+  const widthForType = (stepType) => {
+    if (stepType === 'metric_summary') return 300;
+    if (stepType === 'insight_note')   return 360;
+    if (stepType === 'insight_slot')   return 360; // inline AI insight placeholder
+    if (stepType === 'summary_slot')   return 400; // final summary placeholder
+    return 620; // dimension_breakdown, time_comparison, driver_analysis
+  };
+
+  // Build expanded step list: insert an insight_slot after each chart step,
+  // and append a summary_slot at the end if any charts are present.
+  const expandedSteps = [];
+  for (const step of steps) {
+    expandedSteps.push(step);
+    if (CHART_TYPES.includes(step.step_type)) {
+      expandedSteps.push({
+        step_id:          `${step.step_id}_insight`,
+        step_type:        'insight_slot',
+        _forChartStepId:  step.step_id,
+      });
+    }
+  }
+  const hasCharts = steps.some(s => CHART_TYPES.includes(s.step_type));
+  if (hasCharts) {
+    expandedSteps.push({ step_id: 'summary', step_type: 'summary_slot' });
+  }
+
+  // Compute sizes with uniform height over expanded list
+  const sizes = expandedSteps.map(s => ({ w: widthForType(s.step_type), h: UNIFORM_H }));
+
+  // Total layout width (sum of card widths + gaps between them)
+  const totalWidth = sizes.reduce((sum, s) => sum + s.w, 0) + CARD_GAP * Math.max(expandedSteps.length - 1, 0);
+
+  // Narrative header — spans total path width above the step row
+  const header = {
+    id: `path-header-${Date.now()}`,
+    type: 'textbox',
+    position: { x: anchor.x, y: anchor.y - HEADER_H - HEADER_GAP },
+    size:     { w: Math.max(totalWidth, 800), h: HEADER_H },
+    data: {
+      text:    `## ${narrative}`,
+      width:   Math.max(totalWidth, 800),
+      height:  HEADER_H,
+      fontSize: 15,
+      isNew:   false,
+      isDashboardTitle: true,
+      createdBy: 'agent',
+    },
+  };
+
+  // Place expanded steps left-to-right; X advances by (card width + gap) after each card
+  let currentX = anchor.x;
+  const arranged = expandedSteps.map((step, i) => {
+    const size = sizes[i];
+    const id   = `path-step-${step.step_id}-${Date.now() + i}`;
+    const item = {
+      id,
+      step_id:   step.step_id,
+      step_type: step.step_type,
+      position:  { x: currentX, y: anchor.y },
+      size,
+      data: step,
+    };
+    currentX += size.w + CARD_GAP;
+    return item;
+  });
+
+  // Connector pairs — kept for reference; actual arrows use absolute coords in the executor
+  const connectors = [];
+  for (let i = 0; i < arranged.length - 1; i++) {
+    connectors.push({ fromId: arranged[i].id, toId: arranged[i + 1].id });
+  }
+
+  return { header, arranged, connectors };
+}
+
+/**
  * Helper function to arrange KPI + Charts dashboard with professional layout
  * Layout pattern:
  * - KPIs in horizontal row at top (with padding, not grid)

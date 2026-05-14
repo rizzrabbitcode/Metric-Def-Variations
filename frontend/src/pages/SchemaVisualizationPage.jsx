@@ -3,8 +3,18 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, AlertCircle, Send, ChevronUp, ChevronDown, Loader2 } from 'lucide-react';
 import SchemaGraph from '../components/schema/SchemaGraph';
 import SchemaNodeDetail from '../components/schema/SchemaNodeDetail';
+import { useConfig } from '../contexts/ConfigContext';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+
+function sourceFilenameForDatasetId(schema, datasetId) {
+  const rels = Array.isArray(schema?.relationships) ? schema.relationships : [];
+  for (const rel of rels) {
+    if (rel.dataset_a_id === datasetId && rel.dataset_a_name) return rel.dataset_a_name.trim();
+    if (rel.dataset_b_id === datasetId && rel.dataset_b_name) return rel.dataset_b_name.trim();
+  }
+  return null;
+}
 
 // ─── Build graph nodes + edges from a schema record ───────────────────────────
 function buildGraph(schema) {
@@ -71,6 +81,17 @@ function buildGraph(schema) {
     });
   }
 
+  // Single-file library row: no relationship IDs — one synthetic node for display
+  if (nodes.length === 0 && Number(schema.file_count) === 1 && schema.library_snapshot?.source_filename) {
+    const nid = `${schema.id}-library`;
+    nodes.push({
+      id: nid,
+      label: schema.library_snapshot.source_filename,
+      nodeType: 'source',
+      rows: schema.library_snapshot.rows ?? schema.record_count ?? null,
+    });
+  }
+
   return { nodes, edges };
 }
 
@@ -78,6 +99,7 @@ function buildGraph(schema) {
 export default function SchemaVisualizationPage() {
   const { schemaId } = useParams();
   const navigate = useNavigate();
+  const { apiKey, selectedModel, gemmaModel } = useConfig();
 
   // ── Core data ──
   const [schema, setSchema]                 = useState(null);
@@ -119,11 +141,34 @@ export default function SchemaVisualizationPage() {
       .then(data => {
         const rec = data.data || data;
         setSchema(rec);
-        // Default selection: merged output node if present, otherwise first source node
+        setAnalysisMap({});
+        setMetaMap({});
+        setPreviewMap({});
+        setPreviewErrorMap({});
+        setPreviewLoadingMap({});
+        const libNodeId = `${rec.id}-library`;
+        if (Number(rec.file_count) === 1 && rec.library_snapshot?.source_filename) {
+          const snap = rec.library_snapshot;
+          if (snap.analysis) {
+            setAnalysisMap({ [libNodeId]: snap.analysis });
+          }
+          setMetaMap({
+            [libNodeId]: {
+              dataset_id: libNodeId,
+              filename: snap.source_filename,
+              rows: snap.rows ?? rec.record_count,
+              dimensions: snap.dimensions || [],
+              measures: snap.measures || [],
+            },
+          });
+        }
+        // Default selection: merged output node if present, else first source / library node
         if (rec.merged_dataset_id) {
           setSelectedNodeId(rec.merged_dataset_id);
         } else if (rec.relationships?.length > 0) {
           setSelectedNodeId(rec.relationships[0].dataset_a_id);
+        } else if (Number(rec.file_count) === 1 && rec.library_snapshot?.source_filename) {
+          setSelectedNodeId(libNodeId);
         }
       })
       .catch(err => setSchemaError(err.message))
@@ -159,20 +204,52 @@ export default function SchemaVisualizationPage() {
 
   // ── Step 3: Load preview for a specific dataset ──
   const loadPreview = useCallback(async (datasetId) => {
-    if (!datasetId) return;
+    if (!datasetId || !schema) return;
+
+    if (String(datasetId).endsWith('-library')) {
+      setPreviewLoadingMap(prev => ({ ...prev, [datasetId]: true }));
+      const snap = schema.library_snapshot;
+      const rows = Array.isArray(snap?.preview_table) ? snap.preview_table : [];
+      if (rows.length > 0) {
+        setPreviewMap(prev => ({ ...prev, [datasetId]: rows }));
+        setPreviewErrorMap(prev => ({ ...prev, [datasetId]: null }));
+      } else {
+        setPreviewMap(prev => ({ ...prev, [datasetId]: [] }));
+        setPreviewErrorMap(prev => ({ ...prev, [datasetId]: 'legacy_no_preview' }));
+      }
+      setPreviewLoadingMap(prev => ({ ...prev, [datasetId]: false }));
+      return;
+    }
+
     setPreviewLoadingMap(prev => ({ ...prev, [datasetId]: true }));
     setPreviewErrorMap(prev => ({ ...prev, [datasetId]: null }));
     try {
-      // Fetch meta first (dimensions, measures, rows)
       const metaRes = await fetch(`${API}/datasets/${datasetId}/meta`);
       if (!metaRes.ok) {
+        const fn = sourceFilenameForDatasetId(schema, datasetId);
+        const blob = fn ? schema.source_previews?.[fn] : null;
+        const fallback = Array.isArray(blob?.preview_table) ? blob.preview_table : [];
+        if (fallback.length > 0) {
+          setMetaMap(prev => ({
+            ...prev,
+            [datasetId]: {
+              dataset_id: datasetId,
+              filename: fn,
+              rows: blob.rows ?? null,
+              dimensions: blob.dimensions || [],
+              measures: blob.measures || [],
+            },
+          }));
+          setPreviewMap(prev => ({ ...prev, [datasetId]: fallback }));
+          setPreviewErrorMap(prev => ({ ...prev, [datasetId]: null }));
+          return;
+        }
         setPreviewErrorMap(prev => ({ ...prev, [datasetId]: 'not_in_session' }));
         return;
       }
       const metaData = await metaRes.json();
       setMetaMap(prev => ({ ...prev, [datasetId]: metaData }));
 
-      // Fetch table rows via /charts (same pattern as SchemaDetailPanel)
       const allCols = [...(metaData.dimensions || []), ...(metaData.measures || [])];
       if (allCols.length > 0) {
         const chartRes = await fetch(`${API}/charts`, {
@@ -188,6 +265,8 @@ export default function SchemaVisualizationPage() {
         if (chartRes.ok) {
           const chartData = await chartRes.json();
           setPreviewMap(prev => ({ ...prev, [datasetId]: chartData.table || [] }));
+        } else {
+          setPreviewMap(prev => ({ ...prev, [datasetId]: [] }));
         }
       } else {
         setPreviewMap(prev => ({ ...prev, [datasetId]: [] }));
@@ -197,7 +276,7 @@ export default function SchemaVisualizationPage() {
     } finally {
       setPreviewLoadingMap(prev => ({ ...prev, [datasetId]: false }));
     }
-  }, []);
+  }, [schema]);
 
   // Load preview when selected node changes (and it hasn't been loaded yet)
   useEffect(() => {
@@ -402,6 +481,7 @@ export default function SchemaVisualizationPage() {
       </div>
 
       {/* ── Body: graph + detail panel ── */}
+      <>
       <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
         {/* Left: React Flow graph */}
         <div
@@ -430,6 +510,26 @@ export default function SchemaVisualizationPage() {
             tableMeta={selectedMeta}
             previewLoading={selectedPrevLoading}
             previewError={selectedPrevError}
+            previewReCreateHref={
+              selectedNodeId && String(selectedNodeId).endsWith('-library')
+                ? '/library/datasets/new'
+                : '/library/schemas/new'
+            }
+            onLibraryAnalysisSaved={(nextAnalysis) => {
+              if (!schema?.id) return;
+              const libId = `${schema.id}-library`;
+              setAnalysisMap((prev) => ({ ...prev, [libId]: nextAnalysis }));
+              setSchema((rec) => {
+                if (!rec) return rec;
+                return {
+                  ...rec,
+                  library_snapshot: {
+                    ...(rec.library_snapshot || {}),
+                    analysis: nextAnalysis,
+                  },
+                };
+              });
+            }}
             onRefreshPreview={() => {
               setPreviewMap(prev => { const n = { ...prev }; delete n[selectedNodeId]; return n; });
               setPreviewErrorMap(prev => { const n = { ...prev }; delete n[selectedNodeId]; return n; });
@@ -451,6 +551,7 @@ export default function SchemaVisualizationPage() {
         error={queryError}
         inputRef={queryInputRef}
       />
+      </>
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }

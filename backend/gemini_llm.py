@@ -156,6 +156,72 @@ def build_merged_dataset(
     return merged_df, full_description
 
 
+def _strip_gemma_thinking(text: str) -> str:
+    """
+    Gemma models emit chain-of-thought reasoning before the final answer.
+    This function removes the preamble and returns only the actual answer.
+
+    Strategy (in priority order):
+      1. Strip <think>/<thinking> XML tags that Gemma 4 uses for chain-of-thought.
+      2. Extract the outermost JSON object via brace-depth matching — this is
+         the correct approach for Dataset Analysis, Batch Analysis, Chart
+         Suggestions, etc., where the answer is always a JSON object. It
+         survives any amount of whitespace and blank lines inside the JSON,
+         unlike the old block-splitting approach which destroyed multi-line JSON.
+      3. Fall back to the original block-walking heuristic for plain-text
+         operations (Chart Insights, Result Refinement, Agentic Objective…).
+    """
+    import re
+
+    # Step 1: strip <think>…</think> / <thinking>…</thinking> (Gemma 4)
+    stripped = re.sub(r'<think(?:ing)?>[\s\S]*?</think(?:ing)?>', '', text, flags=re.IGNORECASE).strip()
+    if not stripped:
+        stripped = text.strip()
+
+    # Step 2: extract outermost JSON object by brace-depth matching
+    brace_start = stripped.find('{')
+    if brace_start != -1:
+        depth = 0
+        for i, ch in enumerate(stripped[brace_start:], start=brace_start):
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return stripped[brace_start:i + 1]
+
+    # Step 3: fallback block-walking heuristic for plain-text outputs
+    MIN_CHARS = 80
+    blocks = [b.strip() for b in stripped.split('\n\n') if b.strip()]
+    if not blocks:
+        return stripped
+    collected: list[str] = []
+    total_chars = 0
+    for block in reversed(blocks):
+        collected.insert(0, block)
+        total_chars += len(block)
+        if total_chars >= MIN_CHARS:
+            break
+    return '\n\n'.join(collected)
+
+
+# Operations whose output is pure narrative text — safe to delegate to a Gemma model
+GEMMA_SAFE_OPERATIONS = {
+    "Result Refinement",
+    "Chart Insights",
+    "Relationship Enrichment",
+    "Dataset Analysis",       # CSV upload — semantic column/summary descriptions
+    "Batch Analysis",         # Multi-CSV upload — dataset summaries + relationship labels
+    "Config Test",            # API key validation only — no primary quota needed
+    "AI-Assisted Fusion",     # Chart merge — selects best variable combo (pure reasoning)
+    "Chart Suggestions",      # Recommends chart variables from dataset schema + user goal
+    "Agentic Objective",      # Agentic mode: generate analysis objective from data schema
+    "Pareto Insight",         # Post-execution Pareto narrative — pure text, tiny prompt
+    "Semantic Model Generation",  # Auto-generate semantic YAML from column metadata
+    "Semantic Metric Suggestion",  # On-demand label/description/formula improvement
+}
+
+
 class GeminiDataFormulator:
     """
     Gemini Data Formulator - AI-Powered Data Analysis Engine
@@ -177,17 +243,21 @@ class GeminiDataFormulator:
         4. Result formatting and presentation
     """
     
-    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-2.5-flash", gemma_model: Optional[str] = None):
         """
         Initialize Gemini Data Formulator
         
         Args:
             api_key: Google Gemini API key (required)
-            model: Gemini model name (default: "gemini-2.5-flash")
+            model: Primary Gemini model name (default: "gemini-2.5-flash")
+            gemma_model: Optional Gemma model name for pure-text tasks (Result Refinement,
+                         Chart Insights, Relationship Enrichment). When provided, those 3
+                         operations are routed to this model's separate quota pool.
         
         Sets up:
             - Gemini API configuration
-            - Model instance
+            - Primary model instance
+            - Optional Gemma model instance for text-only operations
             - LangChain pandas agent (if available)
         """
         if not api_key:
@@ -197,6 +267,15 @@ class GeminiDataFormulator:
         self.model_name = model
         genai.configure(api_key=self.api_key)
         self.model = genai.GenerativeModel(self.model_name)
+
+        self.gemma_model_name = gemma_model or None
+        self.gemma_model = (
+            genai.GenerativeModel(
+                gemma_model,
+                generation_config=genai.types.GenerationConfig(max_output_tokens=8192),
+            )
+            if gemma_model else None
+        )
         
         self.pandas_agent = None
         self.llm = None
@@ -288,9 +367,62 @@ class GeminiDataFormulator:
         Raises:
             Exception: For authentication errors or API connection issues
         """
+        # Route to Gemma when available and operation is pure-text safe
+        use_gemma = (
+            self.gemma_model is not None and
+            operation in GEMMA_SAFE_OPERATIONS
+        )
+        active_model = self.gemma_model if use_gemma else self.model
+        active_model_name = self.gemma_model_name if use_gemma else self.model_name
+
+        import time
+
+        # Retry configuration: retryable HTTP status codes returned by the API
+        _RETRYABLE = ('500', '503', '429')
+        MAX_RETRIES = 3
+
+        last_exc: Exception | None = None
+        response = None
+
+        for attempt in range(MAX_RETRIES):
+            try:
+                response = active_model.generate_content(prompt)
+                last_exc = None
+                break  # success
+            except Exception as e:
+                last_exc = e
+                err_str = str(e)
+                is_retryable = any(code in err_str for code in _RETRYABLE)
+                if is_retryable and attempt < MAX_RETRIES - 1:
+                    wait = 2 ** attempt  # 1 s, 2 s
+                    print(f"⚠️  Gemini/Gemma API error (attempt {attempt + 1}/{MAX_RETRIES}): {e} — retrying in {wait}s")
+                    time.sleep(wait)
+                    continue
+                break  # non-retryable or retries exhausted
+
+        # If Gemma failed and a different primary model is available, fall back to it
+        if last_exc is not None and use_gemma and self.model is not None:
+            print(f"⚠️  Gemma model failed after {MAX_RETRIES} attempt(s) ({last_exc}), falling back to primary: {self.model_name}")
+            try:
+                response = self.model.generate_content(prompt)
+                active_model_name = self.model_name
+                last_exc = None
+            except Exception as fallback_exc:
+                last_exc = fallback_exc
+
+        if last_exc is not None:
+            error_msg = str(last_exc).lower()
+            if any(kw in error_msg for kw in ['api key', 'api_key', 'authentication', 'unauthorized', '401', '403', 'permission', 'invalid key']):
+                print(f"❌ Gemini API authentication error: {last_exc}")
+                raise Exception(f"Invalid API key or authentication failed: {str(last_exc)}")
+            elif any(kw in error_msg for kw in ['connection', 'network', 'timeout', 'unreachable']):
+                print(f"❌ Gemini API connection error: {last_exc}")
+                raise Exception(f"Unable to connect to Gemini API: {str(last_exc)}")
+            else:
+                print(f"❌ Gemini API error: {last_exc}")
+                raise Exception(f"Gemini API error: {str(last_exc)}")
+
         try:
-            response = self.model.generate_content(prompt)
-            
             # Extract token usage from response
             token_usage = {}
             if hasattr(response, 'usage_metadata') and response.usage_metadata:
@@ -303,8 +435,7 @@ class GeminiDataFormulator:
                     "thoughtsTokens": getattr(meta, 'thoughts_token_count', 0) or 0,
                 }
             else:
-                # Fallback: estimate tokens (rough approximation)
-                estimated_input = len(prompt.split()) * 1.3  # rough token estimation
+                estimated_input = len(prompt.split()) * 1.3
                 estimated_output = len(response.text.split()) * 1.3 if response.text else 0
                 token_usage = {
                     "inputTokens": int(estimated_input),
@@ -313,23 +444,30 @@ class GeminiDataFormulator:
                     "cachedTokens": 0,
                     "thoughtsTokens": 0,
                 }
-            
+
             token_usage["apiCalls"] = 1
             token_usage["operation"] = operation
-            
-            return response.text, token_usage
+            token_usage["model_used"] = active_model_name
+
+            response_text = response.text
+            # Strip Gemma chain-of-thought preamble whenever a Gemma model is active —
+            # whether it is the secondary (use_gemma=True) or the primary model.
+            # This covers the case where the user selects a Gemma model as their
+            # primary model in Settings, where use_gemma would be False but the
+            # response still contains <think> tags / prose preamble before the JSON.
+            if response_text and active_model_name and 'gemma' in active_model_name.lower():
+                response_text = _strip_gemma_thinking(response_text)
+
+            return response_text, token_usage
         except Exception as e:
             error_msg = str(e).lower()
-            # Check for authentication/API key errors
-            if any(keyword in error_msg for keyword in ['api key', 'api_key', 'authentication', 'unauthorized', '401', '403', 'permission', 'invalid key']):
+            if any(kw in error_msg for kw in ['api key', 'api_key', 'authentication', 'unauthorized', '401', '403', 'permission', 'invalid key']):
                 print(f"❌ Gemini API authentication error: {e}")
                 raise Exception(f"Invalid API key or authentication failed: {str(e)}")
-            # Check for network/connection errors
-            elif any(keyword in error_msg for keyword in ['connection', 'network', 'timeout', 'unreachable']):
+            elif any(kw in error_msg for kw in ['connection', 'network', 'timeout', 'unreachable']):
                 print(f"❌ Gemini API connection error: {e}")
                 raise Exception(f"Unable to connect to Gemini API: {str(e)}")
             else:
-                # For other errors, log and re-raise to avoid silent failures
                 print(f"❌ Gemini API error: {e}")
                 raise Exception(f"Gemini API error: {str(e)}")
     
@@ -1136,44 +1274,323 @@ Return ONLY valid JSON with no markdown fences, no extra text:
             print(f"⚠️ unify_and_analyse failed: {e}")
             return {}
 
-    def generate_single_chart_code(
+    def _validate_steps(self, steps: list, flow_type: str) -> list:
+        """
+        Post-parse guard: demote any step whose step_type is not allowed for
+        the chosen flow to an insight_note so it never reaches pandas execution.
+        """
+        ALLOWED: dict = {
+            "pareto":      {"metric_summary", "dimension_breakdown", "insight_note"},
+            "trend":       {"metric_summary", "time_comparison", "dimension_breakdown", "insight_note"},
+            "correlation": {"metric_summary", "dimension_breakdown", "time_comparison", "driver_analysis", "insight_note"},
+        }
+        allowed = ALLOWED.get(flow_type, ALLOWED["correlation"])
+        validated = []
+        for step in steps:
+            st = step.get("step_type", "insight_note")
+            if st not in allowed:
+                print(f"⚠️ _validate_steps: demoting '{st}' → insight_note (not allowed for '{flow_type}' flow)")
+                step = dict(step)  # shallow copy so we don't mutate LLM output
+                step["step_type"] = "insight_note"
+                step["content"] = step.get("content") or f"(Step skipped: '{st}' is not valid for {flow_type} analysis.)"
+            validated.append(step)
+        return validated
+
+    def _flow_preamble(self, flow_type: str) -> str:
+        """Return a flow-specific task framing sentence for the LLM prompt."""
+        if flow_type == "pareto":
+            return (
+                "Your task is to identify WHICH segments contribute most to a metric "
+                "(Pareto / 80-20 contribution analysis). Focus on ranking and cumulative contribution — "
+                "NOT on causality or correlation."
+            )
+        elif flow_type == "trend":
+            return (
+                "Your task is to show HOW a metric moves over time. "
+                "Focus on trend direction, seasonality, and period-over-period change."
+            )
+        else:
+            return (
+                "Your task is to design a causal investigation path — a sequence of steps that "
+                "progressively answer WHY the situation is happening, not just WHAT the numbers are."
+            )
+
+    def _flow_sequencing_rules(self, flow_type: str) -> str:
+        """Return the SEQUENCING RULES prompt block for the given flow type."""
+        if flow_type == "trend":
+            return """SEQUENCING RULES (Trend & Seasonality flow):
+- Step 1 MUST be metric_summary (current value + MoM or YoY delta if a date column exists).
+- Step 2 MUST be time_comparison (line chart over the full date range, monthly or weekly grouping).
+- Step 3 MUST be dimension_breakdown (grouped bar: current period vs same period last year; use chart_type="bar").
+- Step 4 MUST be insight_note — describe the direction of the trend and any seasonal pattern found.
+- Maximum 4 steps. Minimum 2 steps.
+- The insight_note MUST reference specific time periods and delta values from earlier steps."""
+        elif flow_type == "pareto":
+            return """SEQUENCING RULES (Pareto / Segmentation flow):
+CRITICAL: Do NOT use driver_analysis for ANY step in this flow.
+CRITICAL: Only use these step types: metric_summary, dimension_breakdown, insight_note.
+CRITICAL: If the user mentions two metrics, pick the PRIMARY one (usually volume/revenue/quantity) for the Pareto ranking.
+
+- Step 1 MUST be metric_summary — total value of the PRIMARY metric.
+  Use kpi_value and kpi_formatted from PRE-COMPUTED MEASURE STATISTICS above.
+
+- Step 2 MUST be dimension_breakdown — bar chart of top 10 contributors, sorted highest first.
+  Use EXACTLY this pandas_code pattern (substitute real column names from ACTUAL DATAFRAME COLUMNS):
+    grouped = df.groupby('<dim_col>')['<metric_col>'].sum().reset_index()
+    result = grouped.sort_values('<metric_col>', ascending=False).head(10).reset_index(drop=True)
+  chart_type="bar", x_column="<dim_col>", y_column="<metric_col>"
+
+- Step 3 MUST be dimension_breakdown — cumulative % share line chart (the Pareto curve).
+  Use EXACTLY this pandas_code pattern:
+    grouped = df.groupby('<dim_col>')['<metric_col>'].sum().reset_index()
+    grouped = grouped.sort_values('<metric_col>', ascending=False).reset_index(drop=True)
+    total = grouped['<metric_col>'].sum()
+    grouped['cumulative_pct'] = (grouped['<metric_col>'].cumsum() / total * 100).round(2)
+    result = grouped[['<dim_col>', 'cumulative_pct']].head(20)
+  chart_type="line", x_column="<dim_col>", y_column="cumulative_pct"
+  Title MUST include "Cumulative %".
+
+- Step 4 MUST be insight_note — state: how many top segments account for what % of total.
+  Classic phrasing: "The top N [segments] account for X% of total [metric]."
+
+- Minimum 3 steps. Maximum 4 steps."""
+        else:
+            # Default: correlation / root-cause analysis
+            return """SEQUENCING RULES (Correlation Analysis flow):
+- Step 1 MUST be metric_summary (establish the baseline).
+- Step 2 MUST be dimension_breakdown or time_comparison (decompose the metric).
+- Step 3 SHOULD be driver_analysis (if numeric correlates exist) or another dimension_breakdown.
+- Step 4 MUST be insight_note (conclude with a causal summary referencing prior steps).
+- Maximum 4 steps. Minimum 2 steps.
+- The insight_note in the last step MUST reference specific findings from earlier steps."""
+
+    def generate_analysis_path(
         self,
-        user_request: str,
+        query: str,
+        schema_context: dict,
+        all_datasets: dict,
+        dataset_metadata: dict,
+        measure_stats: dict,
+        merged_columns: Optional[List[str]] = None,
+        flow_type: str = "correlation",
+    ) -> dict:
+        """
+        Analysis Path Generator — single LLM call that decomposes a user question
+        into 2–4 sequential analysis steps driven by `flow_type`:
+          correlation — causal root-cause investigation (default)
+          trend       — time-series trend & seasonality
+          pareto      — 80/20 segment contribution
+
+        Each step contains everything needed to execute it locally — pandas code,
+        chart config, KPI values, or insight text — so zero follow-up LLM calls
+        are needed.
+
+        Step types:
+          metric_summary    — Key metric KPI card + trend
+          dimension_breakdown — Bar/pie chart breaking metric by category
+          time_comparison   — Line chart comparing metric over time
+          driver_analysis   — Ranked correlation bar chart (pandas corrwith)
+          insight_note      — Plain-text conclusion/summary card
+
+        Returns:
+          {
+            "narrative": str,          — One-sentence framing for canvas header
+            "analysis_path": [
+              {
+                "step_id": int,
+                "step_type": str,
+                "title": str,
+                # metric_summary fields:
+                "kpi_value": float|None,
+                "kpi_formatted": str|None,
+                "kpi_delta": str|None,
+                "pandas_code": str|None,
+                # chart step fields (dimension_breakdown / time_comparison / driver_analysis):
+                "chart_type": str|None,
+                "x_column": str|None,
+                "y_column": str|None,
+                # insight_note fields:
+                "content": str|None,
+              }, ...
+            ],
+            "reasoning": str,
+            "token_usage": dict,
+          }
+        Returns {} on failure.
+        """
+        datasets = schema_context.get("datasets", {})
+        rels = schema_context.get("relationships", [])
+
+        # Build per-table schema blocks (same as unify_and_analyse)
+        table_blocks = []
+        for did, info in datasets.items():
+            df = all_datasets.get(did)
+            descs = info.get("column_descriptions", {})
+            col_parts = [
+                f"{c}: {descs[c]}" if c in descs else c
+                for c in info.get("columns", [])
+            ]
+            sample = df.head(3).to_string(index=False) if df is not None else "(no data)"
+            meta = dataset_metadata.get(did, {})
+            summary = meta.get("dataset_summary", "")
+            block = f"TABLE: {info['name']}  [id: {did}]\n"
+            block += f"Columns: {', '.join(col_parts)}\n"
+            if summary:
+                block += f"Purpose: {summary}\n"
+            block += f"Sample (3 rows):\n{sample}"
+            table_blocks.append(block)
+
+        tables_block = ("\n" + "=" * 60 + "\n").join(table_blocks)
+
+        # Measure stats block
+        stats_lines = []
+        for col, stats in measure_stats.items():
+            stats_lines.append(
+                f"- {col}: sum={stats['sum']:,.2f}, avg={stats['mean']:,.2f}, "
+                f"min={stats['min']:,.2f}, max={stats['max']:,.2f}, count={stats['count']}"
+            )
+        stats_block = "\n".join(stats_lines) if stats_lines else "None"
+
+        # Actual merged column names (critical for pandas code accuracy)
+        merged_cols_block = ""
+        if merged_columns:
+            merged_cols_block = (
+                "ACTUAL DATAFRAME COLUMNS "
+                "(variable 'df' has EXACTLY these columns — use only these names):\n"
+                + ", ".join(merged_columns)
+                + "\n\n"
+            )
+
+        prompt = f"""You are a senior data analyst. A user asked: "{query}"
+
+{self._flow_preamble(flow_type)}
+Each step must build logically on the previous one.
+
+{merged_cols_block}TABLES:
+{"=" * 60}
+{tables_block}
+
+PRE-COMPUTED MEASURE STATISTICS (use these exact numbers for metric_summary KPI values):
+{stats_block}
+
+STEP TYPE LIBRARY:
+- metric_summary: Show the key metric as a KPI card. Use kpi_value (numeric), kpi_formatted (string with units/commas), kpi_delta (e.g. "-12% MoM" or null). Include a simple pandas_code that assigns the scalar to `result`.
+- dimension_breakdown: Group the metric by a category dimension. Write pandas_code that groups and sums, assigning a DataFrame to `result`. Specify chart_type ("bar" or "pie"), x_column (category), y_column (metric).
+- time_comparison: Group metric by a date/time column. pandas_code groups by date period. chart_type must be "line". x_column = date col, y_column = metric.
+- driver_analysis: Find which numeric columns most correlate with the target metric. pandas_code uses df[cols].corrwith(df[target]).abs().sort_values(ascending=False).reset_index(); result.columns = ['driver','correlation']. chart_type = "bar". x_column = "driver", y_column = "correlation".
+- insight_note: A 1–2 sentence conclusion that connects findings from previous steps. No pandas_code needed. Put text in "content" field.
+
+PANDAS CODE RULES:
+- Variable 'df' is the ready-to-use DataFrame — do NOT merge or load anything.
+- Assign final output to a variable named 'result' (must be a DataFrame or scalar).
+- Use .reset_index() after groupby.
+- Use ONLY the exact column names from ACTUAL DATAFRAME COLUMNS above.
+- For driver_analysis: pick 3–5 numeric columns most likely to correlate with the target metric.
+
+{self._flow_sequencing_rules(flow_type)}
+
+Return ONLY valid JSON (no markdown fences, no extra text).
+The analysis_path array must contain ALL steps (typically 3-4).
+Example structure (adapt step types and counts per the SEQUENCING RULES above):
+{{
+  "narrative": "<one sentence framing the analysis>",
+  "analysis_path": [
+    {{
+      "step_id": 1,
+      "step_type": "metric_summary",
+      "title": "<short card title>",
+      "kpi_value": <number>,
+      "kpi_formatted": "<formatted string>",
+      "kpi_delta": "<delta string or null>",
+      "pandas_code": "<python code assigning scalar to result>"
+    }},
+    {{
+      "step_id": 2,
+      "step_type": "dimension_breakdown",
+      "title": "<chart title e.g. Top 10 by Runs>",
+      "chart_type": "bar",
+      "x_column": "<category column>",
+      "y_column": "<metric column>",
+      "pandas_code": "<python code assigning sorted DataFrame to result>"
+    }},
+    {{
+      "step_id": 3,
+      "step_type": "dimension_breakdown",
+      "title": "<Cumulative % Share>",
+      "chart_type": "line",
+      "x_column": "<category column>",
+      "y_column": "cumulative_pct",
+      "pandas_code": "<python code computing cumulative_pct column and assigning to result>"
+    }},
+    {{
+      "step_id": 4,
+      "step_type": "insight_note",
+      "title": "<insight title>",
+      "content": "<1-2 sentence conclusion referencing earlier steps>"
+    }}
+  ],
+  "reasoning": "<one sentence explaining the analytical chain>"
+}}"""
+
+        try:
+            response_text, token_usage = self.run_gemini_with_usage(prompt, operation=f"Analysis Path [{flow_type}]")
+            print(f"✦ generate_analysis_path [{flow_type}] tokens: {token_usage.get('totalTokens', 0)}")
+
+            cleaned = response_text.strip()
+            if "```json" in cleaned:
+                cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+            elif "```" in cleaned:
+                cleaned = cleaned.split("```")[1].strip()
+            else:
+                start = cleaned.find("{")
+                end = cleaned.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    cleaned = cleaned[start:end + 1]
+
+            parsed = json.loads(cleaned)
+            steps = parsed.get("analysis_path", [])
+            if not steps:
+                raise ValueError("No analysis_path steps returned")
+
+            steps = self._validate_steps(steps, flow_type)
+            print(f"✦ generate_analysis_path: {len(steps)} steps, types={[s.get('step_type') for s in steps]}")
+
+            return {
+                "narrative": parsed.get("narrative", query),
+                "analysis_path": steps,
+                "reasoning": parsed.get("reasoning", ""),
+                "token_usage": token_usage,
+            }
+
+        except Exception as e:
+            print(f"⚠️ generate_analysis_path failed: {e}")
+            return {}
+
+    def _build_chart_prompt_context(
+        self,
         schema_context: dict,
         all_datasets: dict,
         dataset_metadata: dict,
         merged_columns: Optional[List[str]] = None,
-    ) -> dict:
+    ) -> str:
         """
-        Smart Single Chart Generator — one focused LLM call that produces
-        exactly ONE pandas transformation and ONE chart spec.
-
-        Unlike unify_and_analyse() which always produces a full 3-5 chart dashboard,
-        this method is designed for "I want this specific chart" requests from the
-        Canvas sidebar. The LLM writes a pandas code block that can filter, rank,
-        compute derived columns, and aggregate — the caller executes it natively.
+        Shared Prompt Scaffold
+        Builds the TABLE blocks + merged_cols_block + suffix_block that every
+        pandas-code-first chart method (generate_single_chart_code,
+        generate_transform_code) needs.  Returns a single multi-line string
+        ready to embed directly in a prompt.
 
         Args:
-            user_request:     Natural language description of the desired chart.
             schema_context:   Output of build_schema_context().
             all_datasets:     DATASETS dict for 3-row sample extraction.
             dataset_metadata: DATASET_METADATA dict for column descriptions.
             merged_columns:   Actual post-join column names in the working DataFrame.
 
         Returns:
-            {
-              "pandas_code": str,        # Complete Python; must assign `result` DataFrame
-              "chart_type": str,         # bar | line | pie | scatter | grouped_bar | ...
-              "dimensions": [str, ...],  # Column names for the X axis / grouping
-              "measures":   [str, ...],  # Column names for the Y axis / values
-              "title":      str,         # Descriptive chart title
-            }
-        Returns {} on failure.
+            Combined context string: merged_cols_block + suffix_block + TABLES section.
         """
         datasets = schema_context.get("datasets", {})
-        rels     = schema_context.get("relationships", [])
 
-        # ── Per-table schema + sample block ──────────────────────────────────
         table_blocks = []
         col_to_tables: Dict[str, list] = {}
 
@@ -1218,12 +1635,53 @@ Return ONLY valid JSON with no markdown fences, no extra text:
                 + "\n\n"
             )
 
+        return (
+            f"{merged_cols_block}{suffix_block}"
+            f"TABLES:\n{'=' * 60}\n{tables_block}"
+        )
+
+    def generate_single_chart_code(
+        self,
+        user_request: str,
+        schema_context: dict,
+        all_datasets: dict,
+        dataset_metadata: dict,
+        merged_columns: Optional[List[str]] = None,
+    ) -> dict:
+        """
+        Smart Single Chart Generator — one focused LLM call that produces
+        exactly ONE pandas transformation and ONE chart spec.
+
+        Unlike unify_and_analyse() which always produces a full 3-5 chart dashboard,
+        this method is designed for "I want this specific chart" requests from the
+        Canvas sidebar. The LLM writes a pandas code block that can filter, rank,
+        compute derived columns, and aggregate — the caller executes it natively.
+
+        Args:
+            user_request:     Natural language description of the desired chart.
+            schema_context:   Output of build_schema_context().
+            all_datasets:     DATASETS dict for 3-row sample extraction.
+            dataset_metadata: DATASET_METADATA dict for column descriptions.
+            merged_columns:   Actual post-join column names in the working DataFrame.
+
+        Returns:
+            {
+              "pandas_code": str,        # Complete Python; must assign `result` DataFrame
+              "chart_type": str,         # bar | line | pie | scatter | grouped_bar | ...
+              "dimensions": [str, ...],  # Column names for the X axis / grouping
+              "measures":   [str, ...],  # Column names for the Y axis / values
+              "title":      str,         # Descriptive chart title
+            }
+        Returns {} on failure.
+        """
+        schema_block = self._build_chart_prompt_context(
+            schema_context, all_datasets, dataset_metadata, merged_columns
+        )
+
         prompt = f"""You are a senior data analyst. Given the dataset schema and sample data below, \
 write ONE focused pandas transformation that answers the user's chart request.
 
-{merged_cols_block}{suffix_block}TABLES:
-{"=" * 60}
-{tables_block}
+{schema_block}
 
 USER REQUEST: "{user_request}"
 
@@ -1236,6 +1694,15 @@ PANDAS CODE RULES:
 - You MAY use: groupby, agg, nlargest, nsmallest, filter, sort_values, assign for derived columns, \
   value_counts, cumsum, pct_change, rolling — whatever best answers the request.
 - Keep it to a single coherent transformation (no multi-chart splits).
+
+PANDAS ANTI-PATTERNS — never write these:
+- WRONG: df.assign(col=lambda x: x['A'] if x['B'] > 0 else 0)
+  (inside assign, x is a full Series column — Python if/else on a Series is ambiguous)
+- CORRECT: df.assign(col=lambda x: (x['A'] / x['B']).where(x['B'] > 0, 0))
+- CORRECT: df.assign(col=lambda x: numpy.where(x['B'] > 0, x['A'] / x['B'], 0))
+- CORRECT for direct column ops: df['col'] = numpy.where(df['B'] > 0, df['A'] / df['B'], 0)
+- For ANY conditional on a column: always use .where(), numpy.where(), or .apply(lambda row: ..., axis=1)
+- NEVER use Python if/else directly on a DataFrame column or inside df.assign() lambdas
 
 CHART TYPE RULES (pick one):
 - 1 dimension + 1 measure → "bar", "pie" (≤8 categories), or "line" (time series)
@@ -1288,6 +1755,228 @@ Return ONLY valid JSON, no markdown fences:
         except Exception as e:
             print(f"⚠️ generate_single_chart_code failed: {e}")
             return {}
+
+    def generate_transform_code(
+        self,
+        transform_request: str,
+        parent_chart_context: dict,
+        schema_context: dict,
+        all_datasets: dict,
+        dataset_metadata: dict,
+        merged_columns: Optional[List[str]] = None,
+    ) -> dict:
+        """
+        Smart Chart Transform Generator — one focused LLM call that produces
+        a pandas transformation starting from the raw dataset.
+
+        Unlike the old generate_transformation_plan() which only saw the
+        already-aggregated chart table, this method gives the LLM full access
+        to the raw (pre-join) DataFrame so it can reference any column,
+        re-aggregate with different groupings, compute new metrics, and bring
+        in data from related tables.
+
+        Args:
+            transform_request:    Natural language description of the desired
+                                  transformation (e.g. "show as % of total",
+                                  "filter to top 10 by revenue").
+            parent_chart_context: Dict with the original chart's metadata:
+                                  {title, dimensions, measures, chart_type}.
+                                  Gives the LLM context about what the user was
+                                  already looking at.
+            schema_context:       Output of build_schema_context().
+            all_datasets:         DATASETS dict for 3-row sample extraction.
+            dataset_metadata:     DATASET_METADATA dict for column descriptions.
+            merged_columns:       Actual post-join column names in the working
+                                  DataFrame.
+
+        Returns:
+            {
+              "pandas_code": str,        # Complete Python; must assign `result` DataFrame
+              "chart_type": str,         # bar | line | pie | scatter | grouped_bar | ...
+              "dimensions": [str, ...],  # Column names for the X axis / grouping
+              "measures":   [str, ...],  # Column names for the Y axis / values
+              "title":      str,         # Descriptive chart title for the new view
+              "token_usage": dict,
+            }
+        Returns {} on failure.
+        """
+        schema_block = self._build_chart_prompt_context(
+            schema_context, all_datasets, dataset_metadata, merged_columns
+        )
+
+        parent_title = parent_chart_context.get("title", "untitled chart")
+        parent_dims  = parent_chart_context.get("dimensions", [])
+        parent_meas  = parent_chart_context.get("measures", [])
+        parent_ctype = parent_chart_context.get("chart_type", "bar")
+
+        prompt = f"""You are a senior data analyst. The user is looking at an existing chart and \
+wants to create a follow-up view by transforming or extending it.
+
+EXISTING CHART (for context — your result is a NEW view, not a modification):
+- Title: "{parent_title}"
+- Dimensions (X-axis / grouping): {parent_dims}
+- Measures (Y-axis / values): {parent_meas}
+- Chart type: {parent_ctype}
+
+{schema_block}
+
+USER TRANSFORM REQUEST: "{transform_request}"
+
+DIMENSION LOCK RULE (MANDATORY — do not ignore):
+- The parent chart groups by {parent_dims}. You MUST keep {parent_dims} as the X-axis \
+groupby dimension in the result DataFrame.
+- Your JSON "dimensions" field MUST be exactly {parent_dims}.
+- You MAY freely change, add, or remove MEASURE columns (Y-axis values).
+- You MAY bring in any column from the raw dataset as a new measure.
+- You MAY filter rows, compute ratios, rank, or sort.
+- Only change the dimension if the user explicitly asks for a completely different grouping \
+axis (e.g. "group by Country", "per team", "break down by region").
+- "show me players by sixes and ducks" = keep {parent_dims} as dimension, add sixes & ducks \
+as measures. Do NOT groupby('Sixes').
+
+PANDAS CODE RULES:
+- Variable 'df' already contains the ready-to-use DataFrame — do NOT call pd.merge().
+- Assign the final result to a variable named 'result' (must be a non-empty DataFrame).
+- The result MUST be a pandas DataFrame (use .reset_index() after groupby).
+- Include print(result) at the end.
+- Use ONLY the exact column names listed in the ACTUAL DATAFRAME COLUMNS block above.
+- You MAY use: groupby, agg, nlargest, nsmallest, filter, sort_values, assign for derived \
+  columns, value_counts, cumsum, pct_change, rolling — whatever best answers the request.
+- For ratio/percentage requests: include both numerator and denominator columns in result \
+  so the chart can display the computed metric.
+
+PANDAS ANTI-PATTERNS — never write these:
+- WRONG: df.assign(col=lambda x: x['A'] if x['B'] > 0 else 0)
+  (inside assign, x is a full Series column — Python if/else on a Series is ambiguous)
+- CORRECT: df.assign(col=lambda x: (x['A'] / x['B']).where(x['B'] > 0, 0))
+- CORRECT: df.assign(col=lambda x: numpy.where(x['B'] > 0, x['A'] / x['B'], 0))
+- CORRECT for direct column ops: df['col'] = numpy.where(df['B'] > 0, df['A'] / df['B'], 0)
+- For ANY conditional on a column: always use .where(), numpy.where(), or .apply(lambda row: ..., axis=1)
+- NEVER use Python if/else directly on a DataFrame column or inside df.assign() lambdas
+
+CHART TYPE RULES (pick one):
+- 1 dimension + 1 measure → "bar", "pie" (≤8 categories), or "line" (time series)
+- 1 dimension + 2 measures → "grouped_bar" or "scatter"
+- Time/date dimension + 1 measure → "line"
+
+Return ONLY valid JSON, no markdown fences:
+{{
+  "pandas_code": "<complete Python code as a single string>",
+  "chart_type": "bar|line|pie|scatter|grouped_bar",
+  "dimensions": ["<column>"],
+  "measures":   ["<column>"],
+  "title":      "<descriptive title for the new view>"
+}}"""
+
+        try:
+            response_text, token_usage = self.run_gemini_with_usage(prompt, operation="Smart Chart Transform")
+            print(f"✦ generate_transform_code tokens: {token_usage.get('totalTokens', 0)}")
+
+            cleaned = response_text.strip()
+            if "```json" in cleaned:
+                cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+            elif "```" in cleaned:
+                cleaned = cleaned.split("```")[1].strip()
+            else:
+                start = cleaned.find("{")
+                end   = cleaned.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    cleaned = cleaned[start:end + 1]
+
+            parsed = json.loads(cleaned)
+
+            if not parsed.get("pandas_code"):
+                raise ValueError("LLM returned no pandas_code")
+
+            print(
+                f"✦ generate_transform_code: chart_type={parsed.get('chart_type')}, "
+                f"dims={parsed.get('dimensions')}, measures={parsed.get('measures')}"
+            )
+
+            return {
+                "pandas_code": parsed["pandas_code"],
+                "chart_type":  parsed.get("chart_type", "bar"),
+                "dimensions":  parsed.get("dimensions", []),
+                "measures":    parsed.get("measures", []),
+                "title":       parsed.get("title", transform_request[:80]),
+                "token_usage": token_usage,
+            }
+
+        except Exception as e:
+            print(f"⚠️ generate_transform_code failed: {e}")
+            return {}
+
+    def fix_pandas_code(
+        self,
+        failed_code: str,
+        error_msg: str,
+        user_request: str,
+        column_names: List[str],
+        parent_dims: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        """
+        Self-Healing Pandas Code Fixer
+
+        Called after _execute_pandas_code() fails. Sends the broken code and the
+        Python traceback back to the LLM and asks for a corrected version.
+        Returns the corrected pandas_code string, or None if it cannot fix it.
+
+        Args:
+            failed_code:  The pandas code string that raised an exception.
+            error_msg:    The Python exception message from exec().
+            user_request: The original natural-language transform request (context).
+            column_names: The exact column names available in the 'df' DataFrame.
+            parent_dims:  Dimension columns that MUST survive in the result (Option B lock).
+        """
+        cols_str = ", ".join(column_names)
+        dim_lock_rule = ""
+        if parent_dims:
+            dim_lock_rule = (
+                f"\nDIMENSION LOCK (MANDATORY): The column(s) {parent_dims} MUST appear "
+                f"in the result DataFrame and MUST be used in groupby(). "
+                f"Do NOT drop or replace these dimension columns.\n"
+            )
+        prompt = f"""You are a pandas expert. The following Python code was executed on a \
+pandas DataFrame and raised an error. Fix the code so it runs correctly.
+
+AVAILABLE COLUMNS in DataFrame 'df': {cols_str}
+
+ORIGINAL REQUEST: "{user_request}"
+{dim_lock_rule}
+FAILED CODE:
+```python
+{failed_code}
+```
+
+ERROR:
+{error_msg}
+
+RULES FOR THE FIX:
+- Keep the same overall intent — produce the same result the user asked for.
+- Variable 'df' is already loaded; do NOT re-read any files or call pd.merge().
+- Assign the final result to a variable named 'result' (must be a non-empty DataFrame).
+- Include print(result) at the end.
+- NEVER use Python if/else on a DataFrame column or inside df.assign() lambdas — a column \
+  is a Series, not a scalar.  Use numpy.where() or Series.where() instead.
+  Example fix: df.assign(col=lambda x: numpy.where(x['B'] > 0, x['A'] / x['B'], 0))
+- Use ONLY the column names listed above.
+
+Return ONLY the corrected Python code as a plain string — no JSON, no markdown fences."""
+
+        try:
+            response_text, _ = self.run_gemini_with_usage(prompt, operation="Fix Pandas Code")
+            fixed = response_text.strip()
+            if "```python" in fixed:
+                fixed = fixed.split("```python")[1].split("```")[0].strip()
+            elif "```" in fixed:
+                fixed = fixed.split("```")[1].strip()
+            if not fixed or "result" not in fixed:
+                return None
+            print("✦ fix_pandas_code: corrected code generated")
+            return fixed
+        except Exception as e:
+            print(f"⚠️ fix_pandas_code failed: {e}")
+            return None
 
     def _analyze_dataset_structure(self, dataset: pd.DataFrame) -> Dict[str, Any]:
         """
@@ -1541,7 +2230,10 @@ Generate ONLY the code, no explanations:"""
             raw_result = execution_globals.get('result', None)
             if isinstance(raw_result, pd.DataFrame) and not raw_result.empty:
                 result_type   = 'table'
-                result_data   = raw_result.to_dict(orient='records')
+                # Clean inf/nan before serialisation so JSON encoding never fails
+                _cleaned = raw_result.replace([np.inf, -np.inf], np.nan)
+                _cleaned = _cleaned.where(pd.notnull(_cleaned), None)
+                result_data   = _cleaned.to_dict(orient='records')
                 result_cols   = list(raw_result.columns)
             elif isinstance(raw_result, (int, float, np.integer, np.floating)):
                 result_type   = 'value'
@@ -2023,6 +2715,7 @@ IMPORTANT:
         conversation_history: Optional[List[Dict[str, Any]]] = None,
         confirmed_relationships: Optional[List[Dict[str, Any]]] = None,
         all_datasets: Optional[Dict[str, Any]] = None,
+        schema_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Generate Agent Actions
@@ -2099,7 +2792,7 @@ IMPORTANT:
                         f"- {name_a}.{lnk.get('col_a')} → {name_b}.{lnk.get('col_b')} "
                         f"({lnk.get('cardinality', '?')})\n"
                     )
-            
+
             # Build canvas state summary
             canvas_summary = self._summarize_canvas_state(canvas_state)
             
@@ -2302,40 +2995,30 @@ ACTION SELECTION (choose based on query intent):
 - Distribute evenly: "spread [charts] evenly", "distribute [charts]" → distribute_shapes
 - Delete: NOT SUPPORTED → suggest manual deletion + reorganize
 
-DERIVED METRIC DETECTION (check FIRST, before chart type selection):
-If the query contains any of: "per", "/", "divided by", "ratio", "rate", "per unit", "per match", "per game", "per day", "per player", "growth %", "margin", "% of", "efficiency", "yield"
-→ The user wants ONE computed metric, NOT two separate chart series
-→ ALWAYS use create_chart with:
-   - measures[]: include ALL source columns needed for the formula (both numerator and denominator)
-   - chartType: "bar" (1 derived metric = 1 dimension + 1 computed measure after transform)
-   - position: "center"
-   - transform_prompt: describe the formula in plain English (e.g. "add a column ducks_per_match = 0 / Mat, then show only that derived column")
-→ DO NOT use scatter/grouped_bar/dual_axis/multi_series_bar for these queries
-→ DO NOT show the raw source columns as separate series — the transform produces the single derived column
+SMART CHART ROUTING (create_chart always uses user_request):
+Every create_chart action MUST include a "user_request" field — a plain English description of
+exactly what the chart should show.  The backend will use this to write pandas code that handles
+ANY analytics natively: rankings, filters, ratios, percentages, derived columns, rolling windows,
+cumulative sums, re-aggregations, cross-table joins — all without extra API calls.
 
-CHART TYPE SELECTION (based on dimensions + measures count):
+For derived/ratio/percentage queries (e.g. "per", "/", "ratio", "margin", "% of", "growth"):
+→ Put the full request in "user_request" — the backend handles the computation automatically
+→ No need to set transform_prompt or manually include source columns in measures[]
+→ Simply describe what you want: "profit margin by category" or "revenue per unit by product"
+
+"dimensions" and "measures" are HINT fields — include them when the column mapping is obvious,
+but the backend does NOT require them (user_request drives the actual computation).
+
+CHART TYPE SELECTION (hint only — backend may override based on computed result shape):
 - 1 dimension + 1 measure → chartType: "bar", "pie", or "line"
 - 1 dimension + 2 measures → chartType: "scatter", "grouped_bar", or "dual_axis"
 - 2 dimensions + 1 measure → chartType: "stacked_bar" or "bubble"
 - 1 dimension + 3-5 measures → chartType: "multi_series_bar"
 
-CREATE_CHART OPTIONAL FIELDS (use when the query implies data manipulation):
-- "agg": override aggregation method → "sum" (default) | "avg" | "min" | "max" | "count"
-  Use when: "average sales", "minimum cost", "count of orders" instead of sum
-- "filters": pre-filter rows before aggregation → {{"DimColumn": ["val1", "val2"]}}
-  Use when: query targets a subset — "Electronics only", "North region", "Q2 data"
-- "sort_order": control result ordering → "measure_desc" | "measure_asc" | "ascending" | "descending" | "dataset"
-  Use when: "top categories", "ranked by profit", "alphabetical"
-- "transform_prompt": natural language description of a derived column or row manipulation AFTER aggregation
-  Use when: query requires a computed metric not available as a raw column — ratio, rate, percentage, per-unit, growth, margin
-  Examples: "profit per unit sold", "revenue growth %", "profit margin = profit / revenue", "top 5 by profit", "normalize by total"
-  DO NOT use transform_prompt for simple aggregations (sum/avg) — those are handled by agg field
-  IMPORTANT: When using transform_prompt, include ALL source columns needed for the formula in measures[]
-
 ACTION SCHEMAS:
-1. create_chart: {{"type": "create_chart", "dimensions": ["dim"], "measures": ["measure"], "chartType": "bar", "agg": "sum", "filters": {{}}, "sort_order": "dataset", "transform_prompt": "optional: derived column description", "position": "center", "reasoning": "why"}}
+1. create_chart: {{"type": "create_chart", "user_request": "plain English chart description", "dimensions": ["hint_dim"], "measures": ["hint_measure"], "chartType": "bar", "position": "center", "reasoning": "why"}}
 2. create_kpi: {{"type": "create_kpi", "query": "description", "value": 12345.67, "formatted_value": "12,345.67", "explanation": "brief explanation", "position": "center", "reasoning": "why"}}
-3. create_dashboard: {{"type": "create_dashboard", "dashboardType": "sales|executive|operations|analysis|general", "layoutStrategy": "grid|hero|flow|comparison|kpi-dashboard", "elements": [{{"type": "chart|kpi|insight", "dimensions": ["dim"], "measures": ["meas"], "chartType": "bar", "agg": "sum", "filters": {{}}, "sort_order": "dataset", "transform_prompt": "optional", "reasoning": "why"}}], "reasoning": "overall reasoning"}}
+3. create_dashboard: {{"type": "create_dashboard", "dashboardType": "sales|executive|operations|analysis|general", "layoutStrategy": "grid|hero|flow|comparison|kpi-dashboard", "elements": [{{"type": "chart|kpi|insight", "user_request": "plain English chart description", "dimensions": ["hint"], "measures": ["hint"], "chartType": "bar", "reasoning": "why"}}], "reasoning": "overall reasoning"}}
 4. ai_query: {{"type": "ai_query", "query": "analytical question", "position": "center", "reasoning": "why"}}
 5. create_insight: {{"type": "create_insight", "text": "insight text", "position": "center", "reasoning": "why"}}
 6. generate_chart_insights: {{"type": "generate_chart_insights", "chartId": "existing-id", "position": "center", "reasoning": "why"}}
@@ -2382,23 +3065,21 @@ EXAMPLE 6 - "calculate total profit and average revenue" (KPI with pre-computed 
 EXAMPLE 7 - "create a sales dashboard" (multi-element dashboard):
 {{"actions": [{{"type": "create_dashboard", "dashboardType": "sales", "layoutStrategy": "kpi-dashboard", "elements": [{{"type": "kpi", "query": "Total {m1}", "value": {m1_sum}, "formatted_value": "{m1_sum:,.2f}", "reasoning": "Key metric"}}, {{"type": "kpi", "query": "Average {m2}", "value": {m2_avg}, "formatted_value": "{m2_avg:,.2f}", "reasoning": "Key metric"}}, {{"type": "chart", "dimensions": ["{dim1}"], "measures": ["{m1}"], "chartType": "bar", "reasoning": "Main breakdown"}}, {{"type": "chart", "dimensions": ["{dim1}"], "measures": ["{m2}"], "chartType": "line", "reasoning": "Trend analysis"}}], "reasoning": "Complete sales dashboard with KPIs and charts"}}], "reasoning": "Coordinated dashboard creation"}}
 
-EXAMPLE 8 - "show {m1} per {m2} by {dim1}" (derived column via transform):
-{{"actions": [{{"type": "create_chart", "dimensions": ["{dim1}"], "measures": ["{m1}", "{m2}"], "chartType": "bar", "position": "center", "transform_prompt": "add a column {m1}_per_{m2} = {m1} / {m2}, then show only that derived column", "reasoning": "Derived per-unit metric requires computed column"}}], "reasoning": "Computed ratio not available as raw column"}}
+EXAMPLE 8 - "show {m1} per {m2} by {dim1}" (derived ratio — user_request does the work):
+{{"actions": [{{"type": "create_chart", "user_request": "show {m1} per {m2} for each {dim1}", "dimensions": ["{dim1}"], "measures": ["{m1}", "{m2}"], "chartType": "bar", "position": "center", "reasoning": "Derived per-unit metric computed from raw dataset"}}], "reasoning": "Computed ratio handled by smart chart backend"}}
 
 EXAMPLE 9 - "show {m1} for {dim1} = X only" (filtered subset):
-{{"actions": [{{"type": "create_chart", "dimensions": ["{dim1}"], "measures": ["{m1}"], "chartType": "bar", "position": "center", "filters": {{"{dim2}": ["specific_value"]}}, "sort_order": "measure_desc", "reasoning": "Filter to specific subset and rank by value"}}], "reasoning": "Subset analysis with ranking"}}
+{{"actions": [{{"type": "create_chart", "user_request": "show {m1} for top categories only, ranked by {m1}", "dimensions": ["{dim1}"], "measures": ["{m1}"], "chartType": "bar", "position": "center", "reasoning": "Filtered and ranked view"}}], "reasoning": "Subset analysis with ranking"}}
 
 CRITICAL RULES:
-1. create_chart MUST have at least 1 dimension AND at least 1 measure from the lists above
-2. Use EXACT column names from Dimensions/Measures lists - do not invent column names
-3. Choose chartType based on dimension/measure count (see CHART TYPE SELECTION above)
+1. create_chart MUST include a "user_request" field describing what the chart should show
+2. "dimensions" and "measures" are hints — use EXACT column names from the lists above when you include them
+3. Choose chartType based on the expected output shape (see CHART TYPE SELECTION above)
 4. Output ONLY valid JSON, no markdown code blocks
 5. Position MUST be: "center", "right_of_chart", or "below_chart"
-6. For "vs" or "and" queries comparing multiple metrics side by side, use 2+ measures with scatter/grouped_bar/multi_series_bar
-   EXCEPTION: "X per Y", "X divided by Y", "ratio of X to Y", "X per match/unit/game/day" → use transform_prompt (single derived column), NOT a multi-measure chart
-7. Use transform_prompt for derived/computed columns (ratios, rates, per-unit, margins, growth %)
-8. Use filters when the query targets a named subset of data (specific category, region, time period)
-9. Use agg when the query implies avg/min/max/count aggregation instead of sum"""
+6. For ratio/percentage/derived queries: put the full description in user_request — do NOT add transform_prompt
+7. For subset/filter queries: describe the filter criteria in user_request directly
+8. For multi-measure comparisons: still use user_request but set dimensions/measures hints accordingly"""
 
             # Build conversation history section to inject into the prompt
             history_context = ""
@@ -2713,3 +3394,113 @@ CRITICAL RULES:
             normalized.append(action)
         
         return normalized
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Agentic Objective — generate analysis objective from data schema alone
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def generate_agentic_objective(
+        self,
+        schema_context: dict,
+        measure_stats: dict,
+        dataset_metadata: dict,
+        canvas_shape_count: int = 0,
+    ) -> dict:
+        """
+        Agentic Mode — generates a comprehensive analytical objective and
+        optional anomaly investigation question entirely from the data schema
+        and pre-computed statistics. No user query needed.
+
+        Returns:
+          {
+            "primary_objective": str,    — main dashboard objective
+            "key_metrics":       [str],  — top 3 measure columns to highlight
+            "anomaly_question":  str | None, — causal question if anomaly detected
+            "narrative":         str,    — one-sentence description of what this data covers
+            "token_usage":       dict,
+          }
+        """
+        # Build a concise summary of the data for the prompt
+        tables = schema_context.get("tables", []) if isinstance(schema_context, dict) else []
+        table_summaries = []
+        for t in tables[:4]:
+            name = t.get("name", "unknown")
+            dims = t.get("dimensions", [])[:5]
+            meas = t.get("measures", [])[:5]
+            table_summaries.append(f"  Table '{name}': dimensions={dims}, measures={meas}")
+        tables_str = "\n".join(table_summaries) or "  (schema not available)"
+
+        # Top measure stats (detect potential anomalies via high variance)
+        stats_lines = []
+        anomaly_hints = []
+        for col, stats in list(measure_stats.items())[:10]:
+            mean_v = stats.get("mean", 0)
+            min_v  = stats.get("min", 0)
+            max_v  = stats.get("max", 0)
+            if mean_v and min_v and max_v:
+                ratio = (max_v - min_v) / (abs(mean_v) + 1e-9)
+                stats_lines.append(f"  {col}: mean={mean_v:.1f}, min={min_v:.1f}, max={max_v:.1f}")
+                if ratio > 5:
+                    anomaly_hints.append(col)
+        stats_str = "\n".join(stats_lines) or "  (no numeric stats)"
+
+        # Dataset summaries from metadata
+        meta_summaries = []
+        for did, meta in list(dataset_metadata.items())[:3]:
+            if isinstance(meta, dict) and meta.get("success"):
+                summary = meta.get("dataset_summary", "")[:120]
+                if summary:
+                    meta_summaries.append(f"  - {summary}")
+        meta_str = "\n".join(meta_summaries) or ""
+
+        canvas_note = f"Canvas already has {canvas_shape_count} shapes." if canvas_shape_count > 0 else "Canvas is empty — build a complete overview."
+
+        prompt = f"""You are an autonomous data analyst. Based on the dataset schema and statistics below,
+generate the most valuable analytical objective a business user would want to see.
+
+{tables_str}
+
+Key metric statistics:
+{stats_str}
+
+{meta_str}
+
+{canvas_note}
+
+Return ONLY a JSON object:
+{{
+  "primary_objective": "A specific business objective in one sentence (e.g. 'Analyze sales performance by region and product to identify top drivers and underperformers')",
+  "key_metrics": ["list", "of", "up to 3 measure column names to highlight"],
+  "anomaly_question": "A causal question if you noticed high variance in any metric (e.g. 'Why does X vary so dramatically?'), or null if data looks stable",
+  "narrative": "One sentence describing what this data is about (e.g. 'Your data covers 2 years of sales transactions across 4 regions')"
+}}
+
+Rules:
+- Use actual column names from the schema
+- primary_objective must be specific and actionable
+- anomaly_question: only set if ratio of (max-min)/mean > 5 for any metric, else null
+- Keep narrative factual and grounded in what you see"""
+
+        try:
+            raw, token_usage = self.run_gemini_with_usage(prompt, operation="Agentic Objective")
+            raw = raw.strip()
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+            result = json.loads(raw)
+            result["token_usage"] = token_usage
+            print(f"✦ Agentic objective: {result.get('primary_objective', '')[:80]}")
+            return result
+        except Exception as e:
+            print(f"⚠️ generate_agentic_objective failed: {e}")
+            # Graceful fallback: build a generic objective from column names
+            all_measures = list(measure_stats.keys())[:3]
+            fallback_obj = f"Provide a comprehensive overview of {', '.join(all_measures) or 'the dataset'}"
+            return {
+                "primary_objective": fallback_obj,
+                "key_metrics": all_measures,
+                "anomaly_question": None,
+                "narrative": "Analyzing your loaded dataset.",
+                "token_usage": {},
+            }

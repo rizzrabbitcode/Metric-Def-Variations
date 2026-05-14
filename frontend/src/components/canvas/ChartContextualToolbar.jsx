@@ -3,7 +3,7 @@ import {
   track,
   useEditor
 } from '@tldraw/tldraw';
-import { Sparkle, MessageCircleQuestion, Table, ChartColumn, Wand2, MessageSquare } from 'lucide-react';
+import { Sparkle, Table, ChartColumn, Wand2, MessageSquare, FlaskConical } from 'lucide-react';
 
 /**
  * Toolbar Actions Configuration
@@ -29,12 +29,6 @@ const TOOLBAR_ACTIONS = [
     tooltip: 'Generate quick chart insights'
   },
   {
-    id: 'ai-query',
-    label: 'AI Query',
-    icon: MessageCircleQuestion,
-    tooltip: 'Open AI query panel'
-  },
-  {
     id: 'show-table',
     label: 'Data Table',
     icon: Table,
@@ -56,7 +50,6 @@ const TOOLBAR_ACTIONS = [
  * 
  * @param {Function} onTransformShortcut - Callback when Transform button is clicked
  * @param {Function} onQueryShortcut - Callback when Query button is clicked (canvas card)
- * @param {Function} onAIQueryShortcut - Callback when AI Query button is clicked (panel)
  * @param {Function} onChartInsightShortcut - Callback when Chart Insights button is clicked
  * @param {Function} onShowTableShortcut - Callback when Show Data Table button is clicked
  * @param {Function} onChartActionsShortcut - Callback when Chart Actions panel button is clicked
@@ -65,7 +58,6 @@ const TOOLBAR_ACTIONS = [
 const ChartContextualToolbar = track(({ 
   onTransformShortcut,
   onQueryShortcut,
-  onAIQueryShortcut, 
   onChartInsightShortcut, 
   onShowTableShortcut,
   onChartActionsShortcut,
@@ -73,7 +65,8 @@ const ChartContextualToolbar = track(({
 }) => {
   const editor = useEditor();
   const [insightsLoading, setInsightsLoading] = React.useState(false);
-  
+  const [formulaOpen, setFormulaOpen] = React.useState(false);
+
   // Only show toolbar when in select.idle state
   const showToolbar = editor.isIn('select.idle');
   
@@ -87,6 +80,9 @@ const ChartContextualToolbar = track(({
   }
   
   const selectedChart = selectedCharts[0];
+
+  // Check if this chart carries semantic metric metadata
+  const semanticMetric = selectedChart.meta?.semantic_metric || null;
   
   /**
    * Get selection bounds for positioning the toolbar
@@ -137,14 +133,6 @@ const ChartContextualToolbar = track(({
             console.error('❌ onQueryShortcut is not defined');
           }
           break;
-        case 'ai-query':
-          console.log('📍 Calling onAIQueryShortcut with node ID:', nodeId);
-          if (onAIQueryShortcut) {
-            onAIQueryShortcut(nodeId);
-          } else {
-            console.error('❌ onAIQueryShortcut is not defined');
-          }
-          break;
         case 'chart-insights':
           console.log('💡 Calling onChartInsightShortcut with node ID:', nodeId);
           // Show loading state for insights generation
@@ -189,7 +177,7 @@ const ChartContextualToolbar = track(({
    */
   const isActionDisabled = (actionId) => {
     // Disable AI-related actions if API key is not configured
-    if ((actionId === 'ai-query' || actionId === 'chart-insights' || actionId === 'transform' || actionId === 'query') && !apiKeyConfigured) {
+    if ((actionId === 'chart-insights' || actionId === 'transform' || actionId === 'query') && !apiKeyConfigured) {
       return true;
     }
     // Disable insights button while loading
@@ -219,7 +207,7 @@ const ChartContextualToolbar = track(({
         top: position.top,
         display: 'flex',
         flexDirection: 'column',
-        gap: '4px',
+        gap: '2px',
         padding: '6px',
         backgroundColor: '#1a1a1a',
         border: '1px solid #2a2a2a',
@@ -227,14 +215,52 @@ const ChartContextualToolbar = track(({
         boxShadow: '0 4px 12px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.1)',
         zIndex: 1000,
         pointerEvents: 'all',
-        // Ensure toolbar stays at fixed size regardless of canvas zoom
         transform: 'none',
-        width: '48px', // Fixed width
-        minHeight: '224px' // Minimum height to contain 5 buttons
+        minWidth: '148px',
+        maxWidth: '200px'
       }}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
+      {/* Semantic metric badge */}
+      {semanticMetric && (
+        <div style={{ marginBottom: 2 }}>
+          <button
+            title="View semantic metric formula"
+            onClick={e => { e.stopPropagation(); setFormulaOpen(o => !o); }}
+            style={{
+              display: 'flex', flexDirection: 'row', alignItems: 'center',
+              gap: 8, padding: '6px 8px', width: '100%',
+              background: formulaOpen ? '#1e3a5f' : 'transparent',
+              border: 'none', borderRadius: 7, cursor: 'pointer',
+              color: '#60A5FA',
+            }}
+          >
+            <FlaskConical size={14} />
+            <span style={{ fontSize: 12, fontWeight: 600 }}>
+              {semanticMetric.label || semanticMetric.name}
+            </span>
+          </button>
+          {formulaOpen && (
+            <div style={{
+              padding: '6px 8px 4px', borderTop: '1px solid #2a2a2a',
+            }}>
+              <code style={{
+                fontSize: 10, color: '#93C5FD', fontFamily: 'monospace',
+                wordBreak: 'break-all', display: 'block', marginBottom: 3,
+              }}>
+                {semanticMetric.expression}
+              </code>
+              {semanticMetric.description && (
+                <p style={{ fontSize: 10, color: '#9CA3AF', margin: 0 }}>
+                  {semanticMetric.description}
+                </p>
+              )}
+            </div>
+          )}
+          <div style={{ height: 1, background: '#2a2a2a', margin: '2px 0' }} />
+        </div>
+      )}
       {TOOLBAR_ACTIONS.map((action) => {
         const disabled = isActionDisabled(action.id);
         const IconComponent = getActionIcon(action);
@@ -254,18 +280,20 @@ const ChartContextualToolbar = track(({
             disabled={disabled}
             style={{
               display: 'flex',
+              flexDirection: 'row',
               alignItems: 'center',
-              justifyContent: 'center',
-              padding: '0',
-              fontSize: '0', // Remove any text influence
+              justifyContent: 'flex-start',
+              gap: '8px',
+              padding: '6px 8px',
+              textAlign: 'left',
               cursor: disabled ? 'not-allowed' : 'pointer',
               opacity: disabled ? 0.3 : 1,
               backgroundColor: 'transparent',
               border: 'none',
               borderRadius: '7px',
-              width: '36px',
-              height: '36px',
-              flexShrink: 0, // Prevent button from shrinking
+              width: '100%',
+              minHeight: '34px',
+              flexShrink: 0,
               transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
               color: disabled ? '#6b6b6b' : '#ffffff',
               position: 'relative'
@@ -281,8 +309,29 @@ const ChartContextualToolbar = track(({
               e.currentTarget.style.transform = 'scale(1)';
             }}
           >
-            <span className={isLoading ? 'loading-spin' : ''} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '20px', height: '20px' }}>
-              <IconComponent size={20} strokeWidth={2} />
+            <span
+              className={isLoading ? 'loading-spin' : ''}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: '20px',
+                height: '20px',
+                flexShrink: 0
+              }}
+            >
+              <IconComponent size={18} strokeWidth={2} />
+            </span>
+            <span
+              style={{
+                fontSize: '11px',
+                fontWeight: 500,
+                lineHeight: 1.2,
+                whiteSpace: 'normal',
+                textAlign: 'left'
+              }}
+            >
+              {action.label}
             </span>
           </button>
         );

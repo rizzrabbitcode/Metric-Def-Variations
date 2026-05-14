@@ -28,7 +28,6 @@ const TLDrawCanvas = ({
   initialViewport,
   onTransformShortcut,
   onQueryShortcut,
-  onAIQueryShortcut,
   onChartInsightShortcut,
   onShowTableShortcut,
   onChartActionsShortcut,
@@ -51,7 +50,6 @@ const TLDrawCanvas = ({
       console.log('🔧 ContextualToolbarComponent rendering with callbacks:', {
         hasTransform: !!onTransformShortcut,
         hasQuery: !!onQueryShortcut,
-        hasAIQuery: !!onAIQueryShortcut,
         hasInsights: !!onChartInsightShortcut,
         hasShowTable: !!onShowTableShortcut,
         hasChartActions: !!onChartActionsShortcut,
@@ -63,7 +61,6 @@ const TLDrawCanvas = ({
           {...props}
           onTransformShortcut={onTransformShortcut}
           onQueryShortcut={onQueryShortcut}
-          onAIQueryShortcut={onAIQueryShortcut}
           onChartInsightShortcut={onChartInsightShortcut}
           onShowTableShortcut={onShowTableShortcut}
           onChartActionsShortcut={onChartActionsShortcut}
@@ -75,7 +72,7 @@ const TLDrawCanvas = ({
     return {
       InFrontOfTheCanvas: ContextualToolbarComponent
     };
-  }, [onTransformShortcut, onQueryShortcut, onAIQueryShortcut, onChartInsightShortcut, onShowTableShortcut, onChartActionsShortcut, apiKeyConfigured]);
+  }, [onTransformShortcut, onQueryShortcut, onChartInsightShortcut, onShowTableShortcut, onChartActionsShortcut, apiKeyConfigured]);
 
   // Watch for new nodes being added AND existing nodes being updated
   useEffect(() => {

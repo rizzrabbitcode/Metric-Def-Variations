@@ -25,6 +25,8 @@ export const ACTION_TYPES = {
   ALIGN_SHAPES: 'align_shapes',
   DISTRIBUTE_SHAPES: 'distribute_shapes',
   SMART_PLACE: 'smart_place',
+  // Analysis Path — causal investigation flow on canvas
+  CREATE_ANALYSIS_PATH: 'create_analysis_path',
 };
 
 export const POSITION_TYPES = {
@@ -98,5 +100,7 @@ export const ACTION_WEIGHTS = {
   [ACTION_TYPES.ALIGN_SHAPES]: 'local',
   [ACTION_TYPES.DISTRIBUTE_SHAPES]: 'local',
   [ACTION_TYPES.SMART_PLACE]: 'local',
+  // Analysis Path — handled by /analysis-path SSE (1 Gemini call on backend)
+  [ACTION_TYPES.CREATE_ANALYSIS_PATH]: 'heavy',
 };
 

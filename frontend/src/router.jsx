@@ -10,6 +10,7 @@ import SettingsPage from './pages/SettingsPage';
 import LearnDfusePage from './pages/LearnDfusePage';
 import CanvasPage from './pages/CanvasPage';
 import SchemaVisualizationPage from './pages/SchemaVisualizationPage';
+import DatasetLibraryNewPage from './pages/DatasetLibraryNewPage';
 
 function RequireAuth() {
   const { isAuthenticated, isLoading } = useAuth();
@@ -43,6 +44,7 @@ export const router = createBrowserRouter([
         children: [
           { path: '/canvases', element: <CanvasesPage /> },
           { path: '/library', element: <DataLibraryPage /> },
+          { path: '/library/datasets/new', element: <DatasetLibraryNewPage /> },
           { path: '/library/schemas/new', element: <SchemaPage /> },
           { path: '/library/schemas/:schemaId', element: <SchemaVisualizationPage /> },
           { path: '/learn', element: <LearnDfusePage /> },

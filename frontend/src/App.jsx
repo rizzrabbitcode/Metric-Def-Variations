@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useConfig } from './contexts/ConfigContext';
 import EChartsWrapper from './charts/EChartsWrapper';
 import TLDrawCanvas from './components/canvas/TLDrawCanvas';
+import { composeInsightMarkdownFromApiResult, composeInsightMarkdownFromPreloaded } from './components/ChartInsightsMarkdown';
 import { Button, Badge, Card, CardHeader, CardContent, FileUpload, RadioGroup, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuLabel, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Toast, DatasetSelector } from './components/ui';
 import RelationshipConfirmModal from './components/ui/RelationshipConfirmModal';
 import ExecutionLog from './components/ui/ExecutionLog';
@@ -10,7 +11,8 @@ import SchemaPanel from './components/ui/SchemaPanel';
 import DataWorkflowPanel from './components/ui/DataWorkflowPanel';
 import SimpleCSVFlow from './components/ui/SimpleCSVFlow';
 import SchemaPicker from './components/ui/SchemaPicker';
-import { MoveUpRight, Type, SquareSigma, Merge, X, ChartColumn, Funnel, SquaresExclude, Menu, BarChart, Table, Send, File, Sparkles, Bot, PieChart, Circle, TrendingUp, BarChart2, Settings, Check, Eye, EyeOff, Edit, GitBranch, MenuIcon, Upload, Download, Bold, Italic, Underline as UnderlineIcon, Heading1, Heading2, ArrowRightToLine, ArrowRight, CirclePlus, Plus, Minus, ChevronLeft } from 'lucide-react';
+import DatasetPicker from './components/ui/DatasetPicker';
+import { MoveUpRight, Type, SquareSigma, Merge, X, ChartColumn, Funnel, SquaresExclude, Menu, BarChart, Table, Send, File, Sparkles, Bot, PieChart, Circle, TrendingUp, BarChart2, Settings, Check, Eye, EyeOff, Edit, GitBranch, MenuIcon, Upload, Download, Bold, Italic, Underline as UnderlineIcon, Heading1, Heading2, ArrowRightToLine, ArrowRight, CirclePlus, Plus, Minus, ChevronLeft, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import './tiptap-styles.css';
 import { ECHARTS_TYPES, getEChartsSupportedTypes, getEChartsDefaultType } from './charts/echartsRegistry';
 import { applyUniversalEnhancements } from './charts/enhancementApplier';
@@ -729,7 +731,7 @@ function ChartTypeSelector({ dimensions = [], measures = [], currentType, onType
  * - Chart type switching (bar, pie, scatter, line, etc.)
  * - Aggregation method changes (sum, avg, min, max, count)
  * - AI-powered chart exploration with natural language queries
- * - Chart insight generation with sticky notes
+ * - Chart insight generation (TLDraw insight textbox on canvas)
  * - Add to report functionality with LLM-enhanced summaries
  * - Data table view with filtering capabilities
  * - Dimension filtering with multi-select
@@ -743,21 +745,18 @@ function ChartTypeSelector({ dimensions = [], measures = [], currentType, onType
  * @param {Function} setSettingsPanelOpen - Opens settings panel if API key is missing
  * @param {Function} updateTokenUsage - Updates token usage metrics
  */
-const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, selectedModel, setSettingsPanelOpen, updateTokenUsage, onResizeStart, onResizeEnd }) {
+const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, selectedModel, setSettingsPanelOpen, updateTokenUsage, onResizeStart, onResizeEnd, onCanvasInsightsCreated }) {
   const { title, figure, isFused, strategy, stats, agg, dimensions = [], measures = [], onAggChange, onShowTable, table = [], chartType: externalChartType } = data;
   const [aiLoading, setAiLoading] = useState(false);
-  const [insightSticky, setInsightSticky] = useState(null);
+  const [insightsPlaced, setInsightsPlaced] = useState(false);
   
   // Session tracking for AI feature usage
   const { trackAIUsed } = useSessionTracking();
-  
-  // Auto-display preloaded insights for AI-generated charts
-  React.useEffect(() => {
-    if (data.preloadedInsights && !insightSticky) {
-      console.log(`🎯 Auto-displaying preloaded insights for chart ${id}`);
-      setInsightSticky(data.preloadedInsights);
-    }
-  }, [data.preloadedInsights, id]);
+  const { gemmaModel } = useConfig();
+
+  useEffect(() => {
+    setInsightsPlaced(false);
+  }, [id]);
   
   // Resize functionality state
   const [isResizing, setIsResizing] = useState(false);
@@ -1066,6 +1065,7 @@ const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, se
           chart_id: id,
           api_key: currentApiKey,
           model: currentModel,
+          gemma_model: gemmaModel || undefined,
           user_context: userGoal || null  // Pass user's original goal if available
         })
       });
@@ -1082,14 +1082,17 @@ const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, se
         updateTokenUsage(result.token_usage);
       }
       
-      // Show sticky note with insights (supporting both new and legacy formats)
-      setInsightSticky({
-        contextInsights: result.context_insights || '',
-        genericInsights: result.generic_insights || '',
-        hasContext: result.has_context || false,
-        insight: result.insight,  // Legacy support
-        statistics: result.statistics
-      });
+      const markdown = composeInsightMarkdownFromApiResult(result);
+      if (onCanvasInsightsCreated) {
+        const placed = await onCanvasInsightsCreated({
+          markdown,
+          chartId: id,
+          chartTitle: title || 'Chart'
+        });
+        if (placed) setInsightsPlaced(true);
+      } else {
+        console.warn('ChartNode: onCanvasInsightsCreated not provided; insights not placed on canvas.');
+      }
       
     } catch (error) {
       console.error('Generate insights failed:', error);
@@ -1190,10 +1193,10 @@ const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, se
           }}
           variant="ghost"
           size="icon"
-          disabled={aiLoading || insightSticky !== null}
-          title={insightSticky !== null ? "Insights already shown" : "Generate chart insights"}
+          disabled={aiLoading || insightsPlaced}
+          title={insightsPlaced ? "Insights already added to canvas" : "Generate chart insights"}
           className={`transition-all duration-200 ${
-            insightSticky !== null 
+            insightsPlaced
               ? "text-gray-400 cursor-not-allowed opacity-50" 
               : "text-gray-600 hover:bg-gray-100 hover:text-blue-600"
           }`}
@@ -1299,19 +1302,6 @@ const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, se
           )}
         </>
       )}
-
-      {/* Insight Sticky Note */}
-      {insightSticky && (
-        <div className="absolute top-0 right-0 transform translate-x-full ml-4 z-50">
-          <InsightStickyNote
-            contextInsights={insightSticky.contextInsights}
-            genericInsights={insightSticky.genericInsights}
-            hasContext={insightSticky.hasContext}
-            insight={insightSticky.insight}
-            onClose={() => setInsightSticky(null)}
-          />
-        </div>
-      )}
     </div>
   );
 }, (prevProps, nextProps) => {
@@ -1333,98 +1323,14 @@ const ChartNode = React.memo(function ChartNode({ data, id, selected, apiKey, se
       prevProps.selectedModel === nextProps.selectedModel &&
       prevProps.onSelect === nextProps.onSelect &&
       prevProps.onResizeStart === nextProps.onResizeStart &&
-      prevProps.onResizeEnd === nextProps.onResizeEnd) {
+      prevProps.onResizeEnd === nextProps.onResizeEnd &&
+      prevProps.onCanvasInsightsCreated === nextProps.onCanvasInsightsCreated) {
     return true; // Props are equal, skip re-render
   }
   
   return false; // Props changed, re-render
 });
 
-
-/**
- * InsightStickyNote Component
- * A draggable sticky note that displays AI-generated chart insights.
- * Shows context-aware insights if user query exists, otherwise shows generic insights.
- * 
- * @param {string} contextInsights - Context-aware insights (when user query exists)
- * @param {string} genericInsights - Generic insights (when no user query)
- * @param {boolean} hasContext - Whether context-aware insights are available
- * @param {string} insight - Legacy: full insight text for backward compatibility
- * @param {Function} onClose - Callback when sticky note is closed (optional)
- */
-function InsightStickyNote({ 
-  contextInsights,
-  genericInsights,
-  hasContext,
-  insight, // For backward compatibility
-  onClose
-}) {
-  const [isDragging, setIsDragging] = useState(false);
-  const [currentPosition, setCurrentPosition] = useState({ x: 0, y: 0 });
-  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
-
-  const handleMouseDown = (e) => {
-    setIsDragging(true);
-    setDragStart({
-      x: e.clientX - currentPosition.x,
-      y: e.clientY - currentPosition.y
-    });
-    e.preventDefault();
-  };
-
-  const handleMouseMove = (e) => {
-    if (isDragging) {
-      setCurrentPosition({
-        x: e.clientX - dragStart.x,
-        y: e.clientY - dragStart.y
-      });
-    }
-  };
-
-  const handleMouseUp = () => {
-    setIsDragging(false);
-  };
-
-  // Add global mouse event listeners
-  React.useEffect(() => {
-    if (isDragging) {
-      document.addEventListener('mousemove', handleMouseMove);
-      document.addEventListener('mouseup', handleMouseUp);
-      return () => {
-        document.removeEventListener('mousemove', handleMouseMove);
-        document.removeEventListener('mouseup', handleMouseUp);
-      };
-    }
-  }, [isDragging, dragStart, currentPosition]);
-
-  // Determine what to display: context-aware if available, otherwise generic
-  const displayInsight = hasContext 
-    ? (contextInsights || genericInsights || insight)
-    : (genericInsights || insight);
-
-  return (
-    <div 
-      className="relative bg-yellow-100 border-2 border-yellow-300 rounded-lg shadow-lg p-3 cursor-move"
-      style={{
-        width: 300,
-        minWidth: 250,
-        height: 'auto'
-      }}
-      onMouseDown={handleMouseDown}
-    >
-      {/* Header */}
-      <div className="flex items-center mb-2">
-        <Sparkles className="w-4 h-4 mr-2 text-yellow-800" />
-        <h4 className="font-semibold text-yellow-800 text-sm">Chart Insights</h4>
-      </div>
-      
-      {/* Content - Single insight display */}
-      <div className="text-xs text-yellow-900 whitespace-pre-wrap leading-relaxed">
-        {displayInsight}
-      </div>
-    </div>
-  );
-}
 
 /* === DESIGN SYSTEM COMPONENTS === */
 
@@ -2015,6 +1921,7 @@ function ChartActionsPanel({
           user_query: aiQuery.trim(),
           api_key: apiKey,
           model: selectedModel,
+          gemma_model: gemmaModel || undefined,
           confirmed_relationships: confirmedRelationships.length > 0 ? confirmedRelationships : undefined,
         })
       });
@@ -2178,6 +2085,7 @@ function ChartActionsPanel({
           chart_id: selectedChart.id,
           api_key: apiKey,
           model: selectedModel || 'gemini-2.5-flash',
+          gemma_model: gemmaModel || undefined,
           user_context: selectedChart.data?.user_goal || null
         })
       });
@@ -2227,8 +2135,7 @@ function ChartActionsPanel({
       const stickyX = chartShape.x + chartWidth + insightsOffset;
       const stickyY = chartShape.y;
       
-      // Prepare insights text (prefer generic_insights, fallback to insight)
-      const insightsContent = result.generic_insights || result.insight || 'No insights generated';
+      const insightsContent = composeInsightMarkdownFromApiResult(result);
       
       // Get chart title for the insights header
       const chartTitle = selectedChart.data?.title || chartShape.props?.title || 'Chart';
@@ -2729,152 +2636,6 @@ function ChartActionsPanel({
               </div>
             </div>
             
-            {/* Divider */}
-            <div 
-              className="my-4"
-              style={{
-                height: '1px',
-                backgroundColor: 'var(--color-border)'
-              }}
-            />
-            
-            {/* AI Query Section */}
-            <div ref={aiQuerySectionRef} className="space-y-4">
-              <div>
-                <label 
-                  className="block text-sm font-medium mb-3"
-                  style={{ color: 'var(--color-text)' }}
-                >
-                  Ask AI Query
-                </label>
-                <textarea
-                  ref={aiQueryTextareaRef}
-                  value={aiQuery}
-                  onChange={(e) => setAiQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                      handleAIExplore();
-                    }
-                  }}
-                  placeholder="Ask AI to calculate new metric, filter data, or answer a question"
-                  className="h-40 px-4 py-3 text-sm border rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  style={{
-                    borderColor: 'var(--color-border)',
-                    backgroundColor: 'var(--color-surface)',
-                    color: 'var(--color-text)',
-                    width: '286px'
-                  }}
-                  disabled={aiLoading}
-                />
-              </div>
-              
-              <DesignButton
-                variant="accent"
-                size="lg"
-                onClick={handleAIExplore}
-                disabled={!aiQuery.trim() || aiLoading}
-                style={{
-                  width: '286px',
-                  height: '40px',
-                  padding: '0 16px'
-                }}
-              >
-                {aiLoading ? (
-                  <div className="flex items-center justify-center gap-2">
-                    <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-black"></div>
-                    <span style={{ fontSize: '14px' }}>Processing...</span>
-                  </div>
-                ) : (
-                  <div className="flex items-center justify-center gap-2">
-                    <span style={{ fontSize: '14px' }}>Send Query</span>
-                    <ArrowRightToLine size={18} />
-                  </div>
-                )}
-              </DesignButton>
-              
-              {/* Chart generation execution log — shown when no AI query has been run yet */}
-              {!aiResult && selectedChart?.data?.executionLog?.length > 0 && (
-                <ExecutionLog steps={selectedChart.data.executionLog} />
-              )}
-
-              {/* Results */}
-              {aiResult && (
-                <div className="space-y-3">
-                  <h3 className="text-sm font-medium" style={{ color: 'var(--color-text)' }}>
-                    Results
-                  </h3>
-                  
-                  <div 
-                    className={`p-4 rounded-lg text-sm ${
-                      aiResult.success 
-                        ? 'bg-teal-50 border border-teal-200' 
-                        : 'bg-red-50 border border-red-200'
-                    }`}
-                  >
-                    {/* Scope Indicator */}
-                    {aiResult.success && aiResult.scope_info && (
-                      <div className="mb-3 pb-3 border-b border-teal-200">
-                        <p className="text-xs font-medium text-teal-700">
-                          {aiResult.scope_info.type === 'scoped' && (
-                            <>📊 Analyzed: {aiResult.scope_info.chart_title} ({aiResult.scope_info.rows} rows, {aiResult.scope_info.description})</>
-                          )}
-                          {aiResult.scope_info.type === 'derived' && (
-                            <>🔄 Analyzed: {aiResult.scope_info.description} ({aiResult.scope_info.rows} rows)</>
-                          )}
-                          {aiResult.scope_info.type === 'global' && (
-                            <>🌍 Analyzed: Full dataset ({aiResult.scope_info.rows} rows)</>
-                          )}
-                        </p>
-                      </div>
-                    )}
-                    {aiResult.success && aiResult.merge_info && (
-                      <div className="mb-3 flex items-center gap-1.5 px-2 py-1.5 rounded-md bg-blue-50 border border-blue-200">
-                        <GitBranch size={12} className="text-blue-500 shrink-0" />
-                        <p className="text-xs text-blue-700 leading-snug">
-                          <span className="font-medium">Joined view: </span>{aiResult.merge_info}
-                        </p>
-                      </div>
-                    )}
-                    <p style={{ color: aiResult.success ? '#0f766e' : '#991b1b', whiteSpace: 'pre-wrap' }}>
-                      {aiResult.answer}
-                    </p>
-                  </div>
-                  
-                  {/* Add to Canvas Button */}
-                  {aiResult.success && (
-                    <Button
-                      onClick={handleAddToCanvas}
-                      variant="ghost"
-                      className="w-full text-teal-700 hover:text-teal-800 hover:bg-teal-50 border border-teal-200"
-                    >
-                      <ArrowRight size={16} className="mr-2" />
-                      Add to Canvas
-                    </Button>
-                  )}
-                  
-                  {/* Execution log — surfaces all pipeline steps with zero extra LLM calls */}
-                  {aiResult.success && (() => {
-                    const execSteps = [];
-                    if (aiResult?.scope_info?.description) {
-                      execSteps.push({
-                        label: 'Scope',
-                        detail: `${aiResult.scope_info.description}${aiResult.scope_info.rows != null ? ` (${aiResult.scope_info.rows.toLocaleString()} rows)` : ''}`,
-                      });
-                    }
-                    if (aiResult?.merge_info) {
-                      execSteps.push({ label: 'Join applied', detail: aiResult.merge_info });
-                    }
-                    if (aiResult?.code_steps?.[0]) {
-                      execSteps.push({ label: 'Generated query', code: aiResult.code_steps[0] });
-                    }
-                    if (aiResult?.is_refined && aiResult?.raw_analysis) {
-                      execSteps.push({ label: 'Insight refinement', raw: aiResult.raw_analysis });
-                    }
-                    return <ExecutionLog steps={execSteps} />;
-                  })()}
-                </div>
-              )}
-            </div>
           </>
         )}
       </div>
@@ -3139,11 +2900,6 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   const [qeChartError, setQeChartError] = useState(null);
   const [qeChartLog, setQeChartLog] = useState([]);
 
-  // Smart Chart state (NL-driven single chart with full pandas transformation)
-  const [smartChartPrompt, setSmartChartPrompt] = useState('');
-  const [smartChartLoading, setSmartChartLoading] = useState(false);
-  const [smartChartError, setSmartChartError] = useState(null);
-
   const [selectedDimension, setSelectedDimension] = useState('');
   const [selectedMeasure, setSelectedMeasure] = useState('');
   const [nodes, setNodes] = useState(() => canvasMeta?.canvas_state?.nodes || []);
@@ -3211,11 +2967,11 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   useEffect(() => {
     if (!tldrawEditorRef.current) return;
     
-    // Find nodes with preloadedInsights that don't have sticky notes yet
-    const nodesWithInsights = nodes.filter(node => 
-      node.data?.preloadedInsights?.contextInsights && 
-      !createdStickyNotes.current.has(node.id)
-    );
+    const nodesWithInsights = nodes.filter((node) => {
+      if (!node.data?.preloadedInsights || createdStickyNotes.current.has(node.id)) return false;
+      const body = composeInsightMarkdownFromPreloaded(node.data.preloadedInsights);
+      return body.length > 0;
+    });
     
     if (nodesWithInsights.length === 0) return;
     
@@ -3275,6 +3031,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
             const textboxWidth = 300;
             const textboxHeight = 400;
             
+            const insightText = composeInsightMarkdownFromPreloaded(node.data.preloadedInsights);
             editor.createShape({
               id: textboxId,
               type: 'textbox',
@@ -3283,7 +3040,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
               props: {
                 w: textboxWidth,
                 h: textboxHeight,
-                text: node.data.preloadedInsights.contextInsights,
+                text: insightText,
                 fontSize: 14,
                 isAIInsights: true,
                 chartTitle: chartTitle
@@ -3343,28 +3100,36 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   
   // Sidebar panel states
   const [uploadPanelOpen, setUploadPanelOpen] = useState(false);
-  const [uploadMode, setUploadMode] = useState(null); // null | 'csv' | 'schema'
+  const [uploadMode, setUploadMode] = useState(null); // null | 'csv' | 'schema' | 'dataset'
   const [variablesPanelOpen, setVariablesPanelOpen] = useState(false);
   const [chartActionsPanelOpen, setChartActionsPanelOpen] = useState(false);
   const [selectedChartForActions, setSelectedChartForActions] = useState(null);
   const [scrollToAI, setScrollToAI] = useState(false);
   
   const [settingsPanelOpen, setSettingsPanelOpen] = useState(false);
+  const [showCanvasCallLog, setShowCanvasCallLog] = useState(false);
   // const [agentPanelOpen, setAgentPanelOpen] = useState(false); // DEPRECATED — old AI Agent panel
   const [agentSidebarOpen, setAgentSidebarOpen] = useState(false);
   const [canvasMessages, setCanvasMessages] = useState([]); // Canvas mode conversation
   const [askMessages, setAskMessages] = useState([]); // Ask mode conversation
   const [unifiedMessages, setUnifiedMessages] = useState([]); // Unified super agent conversation
+  const [analysisPathMessages, setAnalysisPathMessages] = useState([]); // Analysis Path conversation
   
   // Config state — sourced from ConfigContext so Settings page and canvas share the same values
   const {
     apiKey, setApiKey,
     selectedModel, setSelectedModel,
-    configStatus, setConfigStatus,
-    configMessage, setConfigMessage,
+    gemmaModel, setGemmaModel,
+    configStatus,
+    configMessage,
     showApiKey, setShowApiKey,
-    isConfigLocked, setIsConfigLocked,
+    isConfigLocked,
     tokenUsage,
+    callLog,
+    clearUsage,
+    handleTestConfiguration,
+    handleEditConfiguration,
+    updateTokenUsage: ctxUpdateTokenUsage,
   } = useConfig();
   
   // Share button state
@@ -3389,7 +3154,6 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   };
 
   // updateTokenUsage — delegates to ConfigContext, then tracks for session analytics
-  const { updateTokenUsage: ctxUpdateTokenUsage } = useConfig();
   const updateTokenUsage = useCallback((newUsage) => {
     if (!newUsage) return;
     ctxUpdateTokenUsage(newUsage);
@@ -3817,6 +3581,62 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
     ));
   }, []);
 
+  /**
+   * Place insights on TLDraw canvas (React Flow ChartNode path).
+   */
+  const handleChartNodeInsightsToCanvas = useCallback(
+    async ({ markdown, chartId, chartTitle }) => {
+      const editor = tldrawEditorRef?.current;
+      if (!editor) {
+        alert('Canvas is not ready. Open the TLDraw canvas to attach insights next to the chart.');
+        return false;
+      }
+      const chartNode = nodes.find((n) => n.id === chartId);
+      let chartShape = editor.getShape(chartId);
+      if (!chartShape) {
+        chartShape = editor.getShape(`shape:${chartId}`);
+      }
+      if (!chartShape && chartNode) {
+        const allShapes = editor.getCurrentPageShapes();
+        chartShape = allShapes.find(
+          (s) =>
+            s.type === 'chart' &&
+            (s.id === chartId ||
+              s.id === `shape:${chartId}` ||
+              (typeof chartId === 'string' && s.id.includes(chartId)) ||
+              s.props?.title === chartNode.data?.title)
+        );
+      }
+      if (!chartShape) {
+        alert('Could not find this chart on the canvas to attach the insights note.');
+        return false;
+      }
+      const chartWidth = chartShape.props?.w || 800;
+      const insightsOffset = 50;
+      const textboxX = chartShape.x + chartWidth + insightsOffset;
+      const textboxY = chartShape.y;
+      const { createShapeId } = await import('@tldraw/tldraw');
+      const textboxId = createShapeId();
+      editor.createShape({
+        id: textboxId,
+        type: 'textbox',
+        x: textboxX,
+        y: textboxY,
+        props: {
+          w: 300,
+          h: 400,
+          text: markdown,
+          fontSize: 14,
+          isAIInsights: true,
+          chartTitle: chartTitle || chartShape.props?.title || 'Chart'
+        }
+      });
+      trackAIInsight();
+      return true;
+    },
+    [nodes, tldrawEditorRef, trackAIInsight]
+  );
+
   // Node types with access to settings state
   const nodeTypes = useMemo(() => ({
     chart: (props) => (
@@ -3830,11 +3650,12 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         updateTokenUsage={updateTokenUsage}
         onResizeStart={handleChartResizeStart}
         onResizeEnd={handleChartResizeEnd}
+        onCanvasInsightsCreated={handleChartNodeInsightsToCanvas}
       />
     ),
     textbox: TextBoxNode,
     table: TableNode
-  }), [handleChartResizeStart, handleChartResizeEnd]);
+  }), [handleChartResizeStart, handleChartResizeEnd, handleChartNodeInsightsToCanvas, apiKey, selectedModel, setSettingsPanelOpen, updateTokenUsage]);
 
   // Convert a pane click event to canvas coordinates
   const toFlowPosition = useCallback((event) => {
@@ -4138,40 +3959,6 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
       alert('Failed to show table: ' + error.message);
     }
   }, [nodes, tldrawEditorRef, trackTableCreated]);
-
-  /**
-   * Handle AI Query Shortcut from Contextual Toolbar
-   * Opens the chart actions panel and scrolls to the AI query section
-   */
-  const handleAIQueryShortcut = useCallback((chartId) => {
-    console.log('🎯 AI Query shortcut triggered for chart:', chartId);
-    console.log('🎯 Current nodes:', nodes.map(n => ({ id: n.id, type: n.type })));
-    
-    // Find the chart node
-    const chartNode = nodes.find(n => n.id === chartId);
-    if (!chartNode) {
-      console.error('❌ Chart node not found:', chartId);
-      console.error('❌ Available node IDs:', nodes.map(n => n.id));
-      return;
-    }
-    
-    // Set the selected chart for actions
-    setSelectedChartForActions(chartNode);
-    
-    // Close all other panels first (just like the sidebar toggle buttons do)
-    setUploadPanelOpen(false);
-    setVariablesPanelOpen(false);
-    setMergePanelOpen(false);
-    setSettingsPanelOpen(false);
-    
-    // Open the chart actions panel
-    setChartActionsPanelOpen(true);
-    
-    // Trigger scroll to AI section after a short delay to ensure panel is mounted
-    setTimeout(() => {
-      setScrollToAI(true);
-    }, 300);
-  }, [nodes]);
 
   /**
    * Handle Chart Actions Shortcut from Contextual Toolbar
@@ -4498,6 +4285,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
           chart_id: chartId,
           api_key: apiKey,
           model: selectedModel || 'gemini-2.5-flash',
+          gemma_model: gemmaModel || undefined,
           user_context: chartNode.data?.user_goal || null
         })
       });
@@ -4539,8 +4327,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
       const textboxX = chartShape.x + chartWidth + insightsOffset;
       const textboxY = chartShape.y;
       
-      // Prepare insights text
-      const insightsContent = result.generic_insights || result.insight || 'No insights generated';
+      const insightsContent = composeInsightMarkdownFromApiResult(result);
       
       // Get chart title for the insights header
       const chartTitle = chartNode.data?.title || chartShape.props?.title || 'Chart';
@@ -5705,7 +5492,8 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
           chart2_id: c2,
           user_goal: userGoal,
           api_key: apiKey,
-          model: selectedModel
+          model: selectedModel,
+          gemma_model: gemmaModel || undefined,
         })
       });
       
@@ -5818,7 +5606,8 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         parent_chart_id,
         transformation_steps,
         sort_order,
-        agg
+        agg,
+        chart_type: backendChartType
       } = transformResult;
       
       // Get parent chart position for positioning derived chart
@@ -5842,9 +5631,13 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         newPosition = getViewportCenter();
       }
       
-      // Determine default chart type
-      const defaultChartType = getEChartsDefaultType(dimensions.length, measures.length);
-      const chartTypeId = defaultChartType.id;
+      // W7: Prefer LLM-selected chart type; fall back to heuristic if not recognised
+      const backendMatch = backendChartType
+        ? Object.values(ECHARTS_TYPES).find(t => t.id === backendChartType)
+        : null;
+      const chartTypeId = backendMatch
+        ? backendMatch.id
+        : getEChartsDefaultType(dimensions.length, measures.length).id;
       
       // Create figure using existing function
       const figure = figureFromPayload({ 
@@ -6117,6 +5910,100 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
     }
   }, [getViewportCenter, trackTableCreated]);
 
+  /** Re-fetch /charts for canvas chart + full-dataset table nodes after server-side clean. */
+  const refreshCanvasDataForDataset = async (datasetId, patch) => {
+    if (!datasetId || !Array.isArray(patch?.dimensions) || !Array.isArray(patch?.measures)) return;
+    const allowed = new Set([...patch.dimensions, ...patch.measures]);
+    const snap = nodesRef.current || [];
+
+    for (const node of snap) {
+      try {
+        if (node.type === 'table' && String(node.id || '').startsWith(`dataset-table-${datasetId}-`)) {
+          const allColumns = [...patch.dimensions, ...patch.measures];
+          if (allColumns.length === 0) continue;
+          const response = await fetch(`${API}/charts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dataset_id: datasetId,
+              dimensions: allColumns,
+              measures: [],
+              agg: 'count',
+            }),
+          });
+          if (!response.ok) continue;
+          const chartPayload = await response.json();
+          const tableData = chartPayload.table || [];
+          if (tableData.length === 0) continue;
+          const headers = Object.keys(tableData[0]);
+          const tableRows = tableData.map((row) => headers.map((header) => row[header]));
+          setNodes((nds) =>
+            nds.map((n) =>
+              n.id === node.id
+                ? {
+                    ...n,
+                    data: {
+                      ...n.data,
+                      headers,
+                      rows: tableRows,
+                      totalRows: patch.rows ?? n.data.totalRows,
+                    },
+                  }
+                : n
+            )
+          );
+          continue;
+        }
+
+        if (node.type !== 'chart' || node.data?.datasetId !== datasetId) continue;
+        if (node.data?.isDerived) continue;
+
+        const nodeDims = node.data?.dimensions || [];
+        const nodeMeas = node.data?.measures || [];
+        const dims = nodeDims.filter((d) => allowed.has(d));
+        const meas = nodeMeas.filter((m) => allowed.has(m));
+        if (dims.length === 0 && meas.length === 0) continue;
+
+        const res = await fetch(`${API}/charts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dataset_id: datasetId,
+            dimensions: dims,
+            measures: meas,
+            agg: node.data.agg || 'sum',
+            filters: node.data.filters || {},
+            sort_order: node.data.sortOrder || 'dataset',
+          }),
+        });
+        if (!res.ok) continue;
+        const chart = await res.json();
+        const chartType = node.data.chartType || 'bar';
+        const figure = figureFromPayload(chart, chartType);
+        setNodes((nds) =>
+          nds.map((n) => {
+            if (n.id !== node.id) return n;
+            return {
+              ...n,
+              data: {
+                ...n.data,
+                dimensions: chart.dimensions ?? dims,
+                measures: chart.measures ?? meas,
+                table: chart.table || [],
+                figure: {
+                  data: figure.data ?? [],
+                  layout: figure.layout ?? null,
+                },
+              },
+            };
+          })
+        );
+      } catch (e) {
+        console.warn('refreshCanvasDataForDataset', node?.id, e);
+      }
+    }
+  };
+
   const uploadCSV = async (file, options = {}) => {
     const { suppressRelationshipModal = false } = options;
     try {
@@ -6173,7 +6060,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
               const enrichRes = await fetch(`${API}/enrich-relationships`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ api_key: apiKey || undefined, model: selectedModel }),
+                body: JSON.stringify({ api_key: apiKey || undefined, model: selectedModel, gemma_model: gemmaModel || undefined }),
               });
               const enriched = enrichRes.ok ? await enrichRes.json() : null;
               const enrichedLinks = enriched?.relationships || relData.relationships || [];
@@ -6237,7 +6124,8 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         body: JSON.stringify({
           dataset_id: dataset_id,
           api_key: apiKey || undefined,
-          model: selectedModel
+          model: selectedModel,
+          gemma_model: gemmaModel || undefined,
         })
       });
 
@@ -6402,6 +6290,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
           goal: goalText.trim(),
           api_key: apiKey,
           model: selectedModel,
+          gemma_model: gemmaModel || undefined,
           num_charts: numCharts
         }),
       });
@@ -6737,6 +6626,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
               chart_id: id,
               api_key: apiKey,
               model: selectedModel,
+              gemma_model: gemmaModel || undefined,
               user_context: goalText  // Pass user's Smart Visualise goal as context
             })
           });
@@ -7144,6 +7034,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         datasetId:    result_dataset_id,
         table:        chart.table || [],
         filters:      {},
+        isDerived:    true,
         isNewlyCreated: true,
         executionLog: qeLog,
       },
@@ -7170,79 +7061,6 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
     }
   };
 
-  // Smart Chart: single-chart NL request routed through /smart-chart (LLM writes pandas)
-  const handleSmartChart = async () => {
-    if (!smartChartPrompt.trim() || smartChartLoading) return;
-    if (!apiKey) return setSmartChartError('Add an API key in Settings to use Smart Chart.');
-    if (datasets.length === 0) return setSmartChartError('Upload a CSV file first.');
-
-    setSmartChartLoading(true);
-    setSmartChartError(null);
-
-    try {
-      const res = await fetch(`${API}/smart-chart`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_request: smartChartPrompt.trim(),
-          api_key: apiKey,
-          model: selectedModel || 'gemini-2.5-flash',
-        }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || 'Smart Chart request failed');
-      }
-
-      const chart = await res.json();
-
-      // Prefer the LLM's chart type hint when it matches a known ECharts type,
-      // otherwise fall back to the dimension/measure-based default.
-      const hintId = chart.chart_type_hint?.toUpperCase();
-      const chartTypeId = (hintId && ECHARTS_TYPES[hintId])
-        ? hintId.toLowerCase()
-        : getEChartsDefaultType(chart.dimensions.length, chart.measures.length).id;
-
-      const figure = figureFromPayload(chart, chartTypeId);
-
-      setNodes(nds => nds.concat({
-        id: chart.chart_id,
-        type: 'chart',
-        position: getViewportCenter(),
-        draggable: true,
-        selectable: false,
-        data: {
-          title:           chart.title,
-          figure,
-          chartType:       chartTypeId,
-          selected:        false,
-          onSelect:        handleChartSelect,
-          onShowTable:     handleShowTable,
-          onAggChange:     updateChartAgg,
-          onAIExplore:     handleAIExplore,
-          agg:             'sum',
-          sortOrder:       'dataset',
-          dimensions:      chart.dimensions,
-          measures:        chart.measures,
-          datasetId:       chart.dataset_id,
-          sourceDatasetId: chart.source_dataset_id || null,
-          table:           chart.table || [],
-          filters:         {},
-          isDerived:       true,
-          isSmartChart:    true,
-          isNewlyCreated:  true,
-        },
-      }));
-
-      setSmartChartPrompt('');
-      trackChartCreatedByAI();
-    } catch (err) {
-      setSmartChartError(err.message || 'Failed to generate chart. Try rephrasing your request.');
-    } finally {
-      setSmartChartLoading(false);
-    }
-  };
 
   // Helper function to format user-friendly error messages
   const formatErrorMessage = (errorMessage) => {
@@ -7338,6 +7156,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                                        target.closest('select') ||
                                        target.closest('textarea') ||
                                        target.closest('.tiptap') ||
+                                       target.closest('.chart-insights-markdown') ||
                                        target.closest('[data-radix-collection-item]');
             
             if (isInteractiveElement) {
@@ -7348,7 +7167,6 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         onPaneClick={onPaneClick}
         onTransformShortcut={handleTransformShortcut}
         onQueryShortcut={handleQueryShortcut}
-        onAIQueryShortcut={handleAIQueryShortcut}
         onChartInsightShortcut={handleChartInsightShortcut}
         onShowTableShortcut={handleShowTable}
         onChartActionsShortcut={handleChartActionsShortcut}
@@ -7360,56 +7178,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   };
 
 
-  // Settings panel handlers
-  const handleTestConfiguration = async () => {
-    if (!apiKey.trim()) {
-      setConfigStatus('error');
-      setConfigMessage('Please enter an API key');
-      return;
-    }
-
-    setConfigStatus('testing');
-    setConfigMessage('Testing configuration...');
-
-    try {
-      const response = await fetch(`${API}/test-config`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          api_key: apiKey,
-          model: selectedModel
-        })
-      });
-
-      const result = await response.json();
-      
-      if (result.success) {
-        setConfigStatus('success');
-        setConfigMessage('Configuration successful! LLM is ready to use.');
-        localStorage.setItem('gemini_api_key', apiKey);
-        localStorage.setItem('gemini_model', selectedModel);
-        setIsConfigLocked(true);
-        
-        if (result.token_usage) {
-          updateTokenUsage(result.token_usage);
-        }
-      } else {
-        setConfigStatus('error');
-        setConfigMessage(`❌ ${formatErrorMessage(result.error)}`);
-      }
-    } catch (error) {
-      setConfigStatus('error');
-      setConfigMessage(`❌ ${formatErrorMessage(error.message)}`);
-    }
-  };
-
-  const handleEditConfiguration = () => {
-    setIsConfigLocked(false);
-    setConfigStatus('idle');
-    setConfigMessage('');
-  };
+  // Settings panel handlers are provided by ConfigContext (handleTestConfiguration, handleEditConfiguration)
 
   // Canvas name save handler
   const saveCanvasName = useCallback(async (newName) => {
@@ -7572,7 +7341,15 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
       {uploadPanelOpen && (
         <SlidingPanel 
           isOpen={uploadPanelOpen} 
-          title={uploadMode === 'csv' ? 'Upload CSV' : uploadMode === 'schema' ? 'Connect Schema' : 'Upload Data'}
+          title={
+            uploadMode === 'csv'
+              ? 'Upload CSV'
+              : uploadMode === 'schema'
+                ? 'Connect Schema'
+                : uploadMode === 'dataset'
+                  ? 'Connect Dataset'
+                  : 'Upload Data'
+          }
           onClose={() => { setUploadPanelOpen(false); setUploadMode(null); }}
           onBack={uploadMode ? () => setUploadMode(null) : undefined}
           size="md"
@@ -7609,41 +7386,80 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
 
             {/* Two-choice picker */}
             {!uploadMode && (
-              <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setUploadMode('dataset')}
+                    className="flex flex-col items-center justify-center gap-2 rounded-xl border-2 p-5 transition-all text-center hover:border-emerald-500 hover:bg-emerald-50/40"
+                    style={{ borderColor: '#E5E7EB', minHeight: '120px' }}
+                  >
+                    <div className="w-10 h-10 rounded-full flex items-center justify-center" style={{ backgroundColor: '#ECFDF5' }}>
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-gray-800">Connect dataset</p>
+                      <p className="text-xs text-gray-500 mt-0.5">Library CSV with saved metadata</p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUploadMode('schema')}
+                    className="flex flex-col items-center justify-center gap-2 rounded-xl border-2 p-5 transition-all text-center hover:border-indigo-500 hover:bg-indigo-50/40"
+                    style={{ borderColor: '#E5E7EB', minHeight: '120px' }}
+                  >
+                    <div className="w-10 h-10 rounded-full flex items-center justify-center" style={{ backgroundColor: '#EEF2FF' }}>
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6366F1" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-gray-800">Data Schema</p>
+                      <p className="text-xs text-gray-500 mt-0.5">Connect a saved schema</p>
+                    </div>
+                  </button>
+                </div>
                 <button
+                  type="button"
                   onClick={() => setUploadMode('csv')}
-                  className="flex flex-col items-center justify-center gap-2 rounded-xl border-2 p-5 transition-all text-center hover:border-blue-500 hover:bg-blue-50/40"
-                  style={{ borderColor: '#E5E7EB', minHeight: '120px' }}
+                  className="w-full text-xs text-gray-500 hover:text-gray-700 py-2 border border-dashed border-gray-200 rounded-lg transition-colors"
                 >
-                  <div className="w-10 h-10 rounded-full flex items-center justify-center" style={{ backgroundColor: '#EFF6FF' }}>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-gray-800">Upload CSV</p>
-                    <p className="text-xs text-gray-500 mt-0.5">Single file, guided steps</p>
-                  </div>
-                </button>
-                <button
-                  onClick={() => setUploadMode('schema')}
-                  className="flex flex-col items-center justify-center gap-2 rounded-xl border-2 p-5 transition-all text-center hover:border-indigo-500 hover:bg-indigo-50/40"
-                  style={{ borderColor: '#E5E7EB', minHeight: '120px' }}
-                >
-                  <div className="w-10 h-10 rounded-full flex items-center justify-center" style={{ backgroundColor: '#EEF2FF' }}>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6366F1" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold text-gray-800">Data Schema</p>
-                    <p className="text-xs text-gray-500 mt-0.5">Connect a saved schema</p>
-                  </div>
+                  Quick session-only upload (not saved to library)
                 </button>
               </div>
             )}
 
             {/* CSV mini-stepper */}
+            {uploadMode === 'dataset' && (
+              <DatasetPicker
+                user={user}
+                onConnected={(name) => {
+                  showToast(`Connected to dataset "${name}"`, 'success');
+                  setUploadMode(null);
+                  setUploadPanelOpen(false);
+                }}
+                showToast={showToast}
+                onRelationshipsConnected={(resolvedRelationships, sourceDatasets) => {
+                  if (resolvedRelationships?.length > 0) {
+                    setConfirmedRelationships(resolvedRelationships);
+                  }
+                  if (sourceDatasets?.length > 0) {
+                    setDatasets(prev => {
+                      const ids = new Set(prev.map(d => d.id));
+                      const newDs = sourceDatasets
+                        .filter(d => !ids.has(d.id))
+                        .map(d => ({ ...d, uploadedAt: new Date().toISOString() }));
+                      return newDs.length > 0 ? [...prev, ...newDs] : prev;
+                    });
+                    setActiveDatasetId(sourceDatasets[0].id);
+                  }
+                }}
+              />
+            )}
+
             {uploadMode === 'csv' && (
               <SimpleCSVFlow
                 apiKey={apiKey}
                 selectedModel={selectedModel}
+                gemmaModel={gemmaModel}
                 updateTokenUsage={updateTokenUsage}
                 onDone={() => { setUploadMode(null); setUploadPanelOpen(false); }}
                 showToast={showToast}
@@ -7660,6 +7476,10 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                   setDatasets(prev => [...prev, newDs]);
                   setActiveDatasetId(meta.dataset_id);
                   createDatasetTable(meta.dataset_id, filename, meta.dimensions, meta.measures, meta.rows);
+                }}
+                onDatasetMetaUpdated={(datasetId, patch) => {
+                  setDatasets(prev => prev.map(d => (d.id === datasetId ? { ...d, ...patch } : d)));
+                  refreshCanvasDataForDataset(datasetId, patch);
                 }}
               />
             )}
@@ -7691,12 +7511,9 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                   setActiveDatasetId(datasetMeta.dataset_id);
                 }}
                 onRelationshipsConnected={(resolvedRelationships, sourceDatasets) => {
-                  // Inject the schema's resolved relationships so canvas Ask mode
-                  // can do cross-table queries without pre-merging
                   if (resolvedRelationships?.length > 0) {
                     setConfirmedRelationships(resolvedRelationships);
                   }
-                  // If any source dataset isn't in the local list yet, add it
                   if (sourceDatasets?.length > 0) {
                     setDatasets(prev => {
                       const ids = new Set(prev.map(d => d.id));
@@ -7705,6 +7522,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                         .map(d => ({ ...d, uploadedAt: new Date().toISOString() }));
                       return newDs.length > 0 ? [...prev, ...newDs] : prev;
                     });
+                    setActiveDatasetId(sourceDatasets[0].id);
                   }
                 }}
               />
@@ -7726,10 +7544,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
               <div>
                 <label 
                   className="block font-medium mb-2"
-                  style={{ 
-                    fontSize: 'var(--font-size-sm)',
-                    color: 'var(--color-text)'
-                  }}
+                  style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-text)' }}
                 >
                   Gemini API Key
                 </label>
@@ -7747,56 +7562,30 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                     type="button"
                     onClick={() => setShowApiKey(!showApiKey)}
                     className="absolute right-3 top-1/2 transform -translate-y-1/2 p-1 rounded transition-colors"
-                    style={{ 
-                      color: 'var(--color-text-muted)',
-                      ':hover': { color: 'var(--color-text-secondary)' }
-                    }}
+                    style={{ color: 'var(--color-text-muted)' }}
                   >
                     {showApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
                   </button>
                 </div>
-                <p 
-                  className="mt-2"
-                  style={{ 
-                    fontSize: 'var(--font-size-xs)',
-                    color: 'var(--color-text-muted)'
-                  }}
-                >
+                <p className="mt-2" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-muted)' }}>
                   Get your free API key from{' '}
-                  <a 
-                    href="https://makersuite.google.com/app/apikey" 
-                    target="_blank" 
-                    rel="noopener noreferrer" 
-                    className="underline"
-                    style={{ color: 'var(--color-primary)' }}
-                  >
+                  <a href="https://makersuite.google.com/app/apikey" target="_blank" rel="noopener noreferrer"
+                    className="underline" style={{ color: 'var(--color-primary)' }}>
                     Google AI Studio
                   </a>
                 </p>
               </div>
 
-              {/* Model Selection */}
+              {/* Primary Model Selection */}
               <div>
-                <label 
-                  className="block font-medium mb-2"
-                  style={{ 
-                    fontSize: 'var(--font-size-sm)',
-                    color: 'var(--color-text)'
-                  }}
-                >
-                  Model Selection
+                <label className="block font-medium mb-2" style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-text)' }}>
+                  Primary Model
                 </label>
                 <Select value={selectedModel} onValueChange={setSelectedModel} disabled={isConfigLocked}>
                   <SelectTrigger className={`w-full ${isConfigLocked ? 'opacity-60' : ''}`}>
                     <SelectValue placeholder="Select a model" />
                   </SelectTrigger>
-                  <SelectContent 
-                    position="popper"
-                    side="bottom"
-                    align="start"
-                    sideOffset={5}
-                    style={{ zIndex: 9999 }}
-                  >
+                  <SelectContent position="popper" side="bottom" align="start" sideOffset={5} style={{ zIndex: 9999 }}>
                     <SelectItem value="gemini-2.5-flash">Gemini 2.5 Flash</SelectItem>
                     <SelectItem value="gemini-2.5-flash-lite">Gemini 2.5 Flash Lite</SelectItem>
                     <SelectItem value="gemini-3.1-flash-lite-preview">Gemini 3.1 Flash Lite — 500 RPD ✦</SelectItem>
@@ -7810,8 +7599,33 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                 </Select>
               </div>
 
+              {/* Secondary Model (Gemma) */}
+              <div>
+                <label className="block font-medium mb-1" style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-text)' }}>
+                  Secondary Model{' '}
+                  <span style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontWeight: 400 }}>(optional — for text tasks)</span>
+                </label>
+                <Select
+                  value={gemmaModel || '__none__'}
+                  onValueChange={(v) => setGemmaModel(v === '__none__' ? '' : v)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="Disabled" />
+                  </SelectTrigger>
+                  <SelectContent position="popper" side="bottom" align="start" sideOffset={5} style={{ zIndex: 9999 }}>
+                    <SelectItem value="__none__">Disabled (use primary for all tasks)</SelectItem>
+                    <SelectItem value="gemma-3-27b-it">Gemma 3 27B — 14,400 RPD (recommended)</SelectItem>
+                    <SelectItem value="gemma-4-31b-it">Gemma 4 31B — 1,500 RPD</SelectItem>
+                    <SelectItem value="gemma-4-26b-a4b-it">Gemma 4 26B MoE — 1,500 RPD</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="mt-1" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-muted)' }}>
+                  Handles Chart Insights, Result Refinement &amp; Relationship Enrichment — freeing primary quota for code generation.
+                </p>
+              </div>
+
               {/* Test/Edit Configuration Button */}
-              <DesignButton 
+              <DesignButton
                 variant={isConfigLocked ? "secondary" : "primary"}
                 size="md"
                 onClick={isConfigLocked ? handleEditConfiguration : handleTestConfiguration}
@@ -7819,43 +7633,22 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                 className="w-full gap-2"
               >
                 {configStatus === 'testing' ? (
-                  <>
-                    <div className="animate-spin h-4 w-4 border-2 border-current border-t-transparent rounded-full" />
-                    Testing...
-                  </>
+                  <><div className="animate-spin h-4 w-4 border-2 border-current border-t-transparent rounded-full" />Testing...</>
                 ) : isConfigLocked ? (
-                  <>
-                    <Edit size={16} />
-                    Edit Configuration
-                  </>
+                  <><Edit size={16} />Edit Configuration</>
                 ) : (
-                  <>
-                    <Check size={16} />
-                    Test Configuration
-                  </>
+                  <><Check size={16} />Test Configuration</>
                 )}
               </DesignButton>
 
               {/* Status Message */}
               {configMessage && (
-                <div 
+                <div
                   className="p-4 rounded-lg text-sm break-words whitespace-normal leading-relaxed border"
                   style={{
-                    backgroundColor: configStatus === 'success' 
-                      ? 'var(--color-success-light)' 
-                      : configStatus === 'error'
-                      ? 'var(--color-error-light)'
-                      : 'var(--color-info-light)',
-                    color: configStatus === 'success' 
-                      ? 'var(--color-success)' 
-                      : configStatus === 'error'
-                      ? 'var(--color-error)'
-                      : 'var(--color-info)',
-                    borderColor: configStatus === 'success' 
-                      ? 'var(--color-success)' 
-                      : configStatus === 'error'
-                      ? 'var(--color-error)'
-                      : 'var(--color-info)'
+                    backgroundColor: configStatus === 'success' ? 'var(--color-success-light)' : configStatus === 'error' ? 'var(--color-error-light)' : 'var(--color-info-light)',
+                    color: configStatus === 'success' ? 'var(--color-success)' : configStatus === 'error' ? 'var(--color-error)' : 'var(--color-info)',
+                    borderColor: configStatus === 'success' ? 'var(--color-success)' : configStatus === 'error' ? 'var(--color-error)' : 'var(--color-info)',
                   }}
                 >
                   {configMessage}
@@ -7864,59 +7657,126 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
 
               {/* API Usage Display */}
               {tokenUsage.apiCalls > 0 && (
-                <div 
-                  className="pt-4 mt-4"
-                  style={{ borderTop: '1px solid var(--color-border)' }}
-                >
-                  <h4 
-                    className="font-medium mb-3"
-                    style={{ 
-                      fontSize: 'var(--font-size-sm)',
-                      color: 'var(--color-text)'
-                    }}
-                  >
-                    API Usage (This Session)
-                  </h4>
-                  <div 
-                    className="space-y-2"
-                    style={{ 
-                      fontSize: 'var(--font-size-xs)',
-                      color: 'var(--color-text-secondary)'
-                    }}
-                  >
-                    <div className="flex justify-between font-medium" style={{ color: 'var(--color-primary, #2563EB)' }}>
-                      <span>API Calls:</span>
+                <div className="pt-4 mt-4" style={{ borderTop: '1px solid var(--color-border)' }}>
+                  <div className="flex items-center justify-between mb-3">
+                    <h4 className="font-medium" style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-text)' }}>
+                      API Usage (This Session)
+                    </h4>
+                    <button
+                      onClick={clearUsage}
+                      className="flex items-center gap-1 rounded px-2 py-1 transition-colors"
+                      style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}
+                      title="Clear usage"
+                    >
+                      <Trash2 size={11} />
+                      Clear
+                    </button>
+                  </div>
+                  <div className="space-y-2" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-secondary)' }}>
+                    <div className="flex justify-between items-center font-semibold px-2 py-1.5 rounded-md" style={{ backgroundColor: 'var(--color-primary, #EFF6FF)', color: 'var(--color-primary, #2563EB)' }}>
+                      <span>API Calls</span>
                       <span>{tokenUsage.apiCalls.toLocaleString()}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span>Input Tokens:</span>
+                      <span>Input Tokens</span>
                       <span>{tokenUsage.inputTokens.toLocaleString()}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span>Output Tokens:</span>
+                      <span>Output Tokens</span>
                       <span>{tokenUsage.outputTokens.toLocaleString()}</span>
                     </div>
                     {(tokenUsage.cachedTokens || 0) > 0 && (
-                      <div className="flex justify-between" style={{ color: 'var(--color-success)' }}>
-                        <span>Cached Tokens:</span>
+                      <div className="flex justify-between" style={{ color: '#16A34A' }}>
+                        <span>Cached Tokens</span>
                         <span>{tokenUsage.cachedTokens.toLocaleString()}</span>
                       </div>
                     )}
                     {(tokenUsage.thoughtsTokens || 0) > 0 && (
                       <div className="flex justify-between" style={{ color: '#7C3AED' }}>
-                        <span>Thinking Tokens:</span>
+                        <span>Thinking Tokens</span>
                         <span>{tokenUsage.thoughtsTokens.toLocaleString()}</span>
                       </div>
                     )}
                     <div className="flex justify-between font-medium pt-2" style={{ borderTop: '1px solid var(--color-border)' }}>
-                      <span>Total Tokens:</span>
+                      <span>Total Tokens</span>
                       <span>{tokenUsage.totalTokens.toLocaleString()}</span>
                     </div>
-                    <div className="flex justify-between font-medium" style={{ color: 'var(--color-success)' }}>
-                      <span>Est. Cost:</span>
+                    <div className="flex justify-between font-medium" style={{ color: '#16A34A' }}>
+                      <span>Est. Cost</span>
                       <span>${tokenUsage.estimatedCost.toFixed(4)}</span>
                     </div>
                   </div>
+
+                  {/* Call Log */}
+                  {callLog.length > 0 && (
+                    <div className="mt-4">
+                      <button
+                        onClick={() => setShowCanvasCallLog(v => !v)}
+                        className="flex items-center gap-1 transition-colors"
+                        style={{ fontSize: '11px', fontWeight: 500, color: 'var(--color-text-muted)' }}
+                      >
+                        {showCanvasCallLog ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        {showCanvasCallLog ? 'Hide' : 'Show'} call log ({callLog.length})
+                      </button>
+                      {showCanvasCallLog && (
+                        <div className="mt-2 rounded-lg overflow-hidden" style={{ border: '1px solid var(--color-border)' }}>
+                          {callLog.map((entry, i) => (
+                            <div
+                              key={i}
+                              className="flex items-center justify-between px-3 py-2"
+                              style={{
+                                fontSize: '11px',
+                                backgroundColor: i % 2 === 0 ? '#FAFAFA' : '#FFFFFF',
+                                borderBottom: i < callLog.length - 1 ? '1px solid #F3F4F6' : 'none',
+                              }}
+                            >
+                              <div className="flex flex-col gap-0.5 min-w-0 flex-1 mr-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-medium truncate" style={{ color: 'var(--color-text)' }}>{entry.operation}</span>
+                                  {entry.modelUsed && (
+                                    <span
+                                      className="flex-shrink-0 font-medium px-1.5 py-0.5 rounded-full"
+                                      style={{
+                                        fontSize: '10px',
+                                        backgroundColor: entry.modelUsed.includes('gemma') ? '#FEF3C7' : '#EFF6FF',
+                                        color: entry.modelUsed.includes('gemma') ? '#92400E' : '#1D4ED8',
+                                      }}
+                                    >
+                                      {({
+                                        'gemini-2.5-flash': 'flash',
+                                        'gemini-2.5-flash-lite': 'flash-lite',
+                                        'gemini-2.5-pro': '2.5-pro',
+                                        'gemini-2.0-flash': '2.0-flash',
+                                        'gemini-1.5-flash': '1.5-flash',
+                                        'gemini-3.1-flash-lite-preview': '3.1-lite',
+                                        'gemma-3-27b-it': 'gemma-3-27b',
+                                        'gemma-4-31b-it': 'gemma-4-31b',
+                                        'gemma-4-26b-a4b-it': 'gemma-4-26b',
+                                      })[entry.modelUsed] ?? entry.modelUsed}
+                                    </span>
+                                  )}
+                                </div>
+                                <span style={{ color: 'var(--color-text-muted)' }}>
+                                  {(entry.inputTokens + entry.outputTokens).toLocaleString()} tokens
+                                  {entry.cachedTokens > 0 && <span style={{ color: '#16A34A' }}> · {entry.cachedTokens.toLocaleString()} cached</span>}
+                                  {entry.thoughtsTokens > 0 && <span style={{ color: '#7C3AED' }}> · {entry.thoughtsTokens.toLocaleString()} thinking</span>}
+                                </span>
+                              </div>
+                              <span className="flex-shrink-0" style={{ color: 'var(--color-text-muted)' }}>
+                                {(() => {
+                                  const diffSec = Math.floor((Date.now() - entry.timestamp) / 1000);
+                                  if (diffSec < 60) return `${diffSec}s ago`;
+                                  const diffMin = Math.floor(diffSec / 60);
+                                  if (diffMin < 60) return `${diffMin}m ago`;
+                                  return `${Math.floor(diffMin / 60)}h ago`;
+                                })()}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -7958,13 +7818,15 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
                 datasetId,
                 apiKey,
                 selectedModel,
+                gemmaModel,
                 figureFromPayload,
                 dataset: activeDataset?.dataframe,
                 datasetAnalysis: datasetAnalysis,
+                updateTokenUsage,
                 trackChartCreatedByAI,
                 trackTableCreated,
                 trackAIInsight,
-                trackAIUsed
+                trackAIUsed,
               }}
               confirmedRelationships={confirmedRelationships}
             />
@@ -7980,224 +7842,10 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         >
           <div className="p-4">
             <div className="space-y-4">
-              {/* Goal-Oriented Chart Suggestion */}
-              <div className="space-y-4">
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <h3 className="text-sm font-medium">Use AI to visualise data</h3>
-                    {suggestions.length > 0 && (
-                      <Button 
-                        onClick={clearSuggestions}
-                        variant="ghost"
-                        size="sm" 
-                        className="text-xs"
-                      >
-                        Clear
-                      </Button>
-                    )}
-                  </div>
-                  <textarea
-                    value={goalText}
-                    onChange={(e) => setGoalText(e.target.value)}
-                    placeholder="e.g., 'Compare sales across regions' or 'Show trend over time' or 'Find correlations'"
-                    className="w-full min-h-[80px] p-3 text-sm border border-gray-300 rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                    maxLength={500}
-                  />
-                  
-                  {/* Number of Charts Counter */}
-                  <div className="flex items-center justify-between mt-3">
-                    <span className="text-sm" style={{ color: 'var(--color-text)' }}>
-                      Number of charts
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setNumCharts(Math.max(1, numCharts - 1))}
-                        disabled={numCharts <= 1}
-                        className="h-8 w-8 p-0"
-                      >
-                        <Minus size={14} />
-                      </Button>
-                      <span className="text-sm font-medium w-8 text-center">
-                        {numCharts}
-                      </span>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setNumCharts(Math.min(5, numCharts + 1))}
-                        disabled={numCharts >= 5}
-                        className="h-8 w-8 p-0"
-                      >
-                        <Plus size={14} />
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-<DesignButton 
-                    variant="accent"
-                    size="lg"
-                    className="w-full gap-2" 
-                    onClick={suggestCharts}
-                    disabled={!goalText.trim() || !datasetAnalysis || suggestionsLoading}
-                    style={{
-                      width: '286px',
-                      height: '40px',
-                      fontSize: '14px'
-                    }}
-                  >
-                    {suggestionsLoading ? (
-                      <div className="flex items-center justify-center gap-2">
-                        <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-black"></div>
-                        <span style={{ fontSize: '14px' }}>Analyzing...</span>
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-center gap-2">
-                        <Sparkles size={16} />
-                        <span style={{ fontSize: '14px' }}>Smart Visualise</span>
-                      </div>
-                    )}
-                  </DesignButton>
-                  
-                  {suggestionsError && (
-                    <div className="text-xs text-red-600 bg-red-50 p-2 rounded">
-                      {suggestionsError}
-                    </div>
-                  )}
-                  
-                  {suggestions.length > 0 && (
-                    <div className="text-xs bg-teal-50 border border-teal-200 text-teal-800 p-2 rounded">
-                      Generated {suggestions.length} visualization{suggestions.length !== 1 ? 's' : ''} based on your goal
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Divider */}
-              <div className="border-t border-gray-200 my-4"></div>
-
-              {/* AI Chart — query-engine section (schema-aware, join-capable) */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium">Generate chart from query</h3>
-                  {confirmedRelationships.length > 0 && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-teal-100 text-teal-800 border border-teal-200">
-                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
-                      </svg>
-                      Schema linked
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-gray-500">
-                  Describe what you want to chart. Joins across tables are handled automatically.
-                </p>
-                <textarea
-                  value={qeChartQuery}
-                  onChange={(e) => { setQeChartQuery(e.target.value); setQeChartError(null); }}
-                  placeholder="e.g. 'Monthly revenue by region' or 'Top 10 products by sales'"
-                  className="w-full min-h-[72px] p-3 text-sm border border-gray-300 rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent"
-                  maxLength={400}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !qeChartLoading && qeChartQuery.trim() && apiKey) {
-                      e.preventDefault();
-                      handleGenerateQEChart();
-                    }
-                  }}
-                />
-                {qeChartError && (
-                  <div className="text-xs text-red-600 bg-red-50 border border-red-200 p-2 rounded">
-                    {qeChartError}
-                  </div>
-                )}
-                <DesignButton
-                  variant="accent"
-                  size="lg"
-                  className="w-full gap-2"
-                  style={{ width: '286px', height: '40px', fontSize: '14px' }}
-                  onClick={handleGenerateQEChart}
-                  disabled={!qeChartQuery.trim() || !apiKey || qeChartLoading || datasets.length === 0}
-                >
-                  {qeChartLoading ? (
-                    <div className="flex items-center justify-center gap-2">
-                      <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-black"></div>
-                      <span style={{ fontSize: '14px' }}>Generating...</span>
-                    </div>
-                  ) : (
-                    <div className="flex items-center justify-center gap-2">
-                      <Sparkles size={16} />
-                      <span style={{ fontSize: '14px' }}>Generate Chart</span>
-                    </div>
-                  )}
-                </DesignButton>
-                {!apiKey && (
-                  <p className="text-xs text-amber-600">Add an API key in Settings to use this feature.</p>
-                )}
-                {/* Execution log shown after a successful chart generation */}
-                <ExecutionLog steps={qeChartLog} />
-              </div>
-
-              {/* Divider */}
-              <div className="border-t border-gray-200 my-4"></div>
-
               {/* Select Variables Section */}
               <div>
                 <h3 className="text-sm font-medium mb-3">Select variables</h3>
               </div>
-
-              {/* Smart Chart — NL prompt that drives full pandas transformations */}
-              <div className="space-y-2 p-3 bg-violet-50 border border-violet-200 rounded-lg">
-                <div className="flex items-center gap-1.5">
-                  <Sparkles size={13} className="text-violet-600 shrink-0" />
-                  <span className="text-xs font-semibold text-violet-700">Smart Chart</span>
-                </div>
-                <p className="text-xs text-violet-600">
-                  Describe exactly what you want — filters, rankings, derived metrics. Skip the dropdowns below.
-                </p>
-                <textarea
-                  value={smartChartPrompt}
-                  onChange={(e) => { setSmartChartPrompt(e.target.value); setSmartChartError(null); }}
-                  placeholder="e.g. 'Top 10 products by revenue' or 'Monthly profit margin trend'"
-                  className="w-full min-h-[64px] p-2.5 text-sm border border-violet-300 rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-violet-400 bg-white"
-                  maxLength={400}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !smartChartLoading && smartChartPrompt.trim() && apiKey) {
-                      e.preventDefault();
-                      handleSmartChart();
-                    }
-                  }}
-                />
-                {smartChartError && (
-                  <div className="text-xs text-red-600 bg-red-50 border border-red-200 p-2 rounded">
-                    {smartChartError}
-                  </div>
-                )}
-                <button
-                  onClick={handleSmartChart}
-                  disabled={!smartChartPrompt.trim() || smartChartLoading || !apiKey || datasets.length === 0}
-                  className="w-full flex items-center justify-center gap-2 px-3 py-2 text-sm font-medium rounded-md bg-violet-600 text-white hover:bg-violet-700 active:bg-violet-800 disabled:bg-gray-300 disabled:text-gray-400 transition-colors"
-                >
-                  {smartChartLoading ? (
-                    <>
-                      <div className="animate-spin rounded-full h-3.5 w-3.5 border-b-2 border-white" />
-                      <span>Generating...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles size={14} />
-                      <span>Generate Smart Chart</span>
-                    </>
-                  )}
-                </button>
-                {!apiKey && (
-                  <p className="text-xs text-amber-600">Add an API key in Settings to use Smart Chart.</p>
-                )}
-              </div>
-
-              {/* Divider */}
-              <div className="border-t border-gray-200 my-1" />
 
               <div>
                 <div className="flex items-center justify-between mb-2">
@@ -8544,6 +8192,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
           setConfirmedRelationships={setConfirmedRelationships}
           apiKey={apiKey}
           selectedModel={selectedModel}
+          gemmaModel={gemmaModel}
           updateTokenUsage={updateTokenUsage}
           showToast={showToast}
           setActiveDatasetId={setActiveDatasetId}
@@ -8555,6 +8204,10 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
             if (acceptedRelationships) setConfirmedRelationships(acceptedRelationships);
           }}
           onClose={() => setWorkflowMode(false)}
+          onDatasetMetaUpdated={(datasetId, patch) => {
+            setDatasets(prev => prev.map(d => (d.id === datasetId ? { ...d, ...patch } : d)));
+            refreshCanvasDataForDataset(datasetId, patch);
+          }}
         />
       )}
 

@@ -24,6 +24,8 @@ export default function SettingsPage() {
     apiKey,
     selectedModel,
     setSelectedModel,
+    gemmaModel,
+    setGemmaModel,
     configStatus,
     configMessage,
     showApiKey,
@@ -129,6 +131,36 @@ export default function SettingsPage() {
                 <SelectItem value="gemini-1.5-flash">Gemini 1.5 Flash</SelectItem>
               </SelectContent>
             </Select>
+          </div>
+
+          {/* Gemma Model (text tasks) */}
+          <div className="mb-5">
+            <label
+              className="block font-medium mb-1"
+              style={{ fontSize: '13px', color: '#374151' }}
+            >
+              Gemma Model{' '}
+              <span style={{ fontSize: '11px', color: '#9CA3AF', fontWeight: 400 }}>
+                (optional — for text tasks)
+              </span>
+            </label>
+            <Select value={gemmaModel || '__none__'} onValueChange={(v) => setGemmaModel(v === '__none__' ? '' : v)}>
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="Disabled — use primary for all tasks" />
+              </SelectTrigger>
+              <SelectContent position="popper" side="bottom" align="start" sideOffset={5}>
+                <SelectItem value="__none__">Disabled (use primary for all tasks)</SelectItem>
+                <SelectItem value="gemma-3-27b-it">Gemma 3 27B — 14,400 RPD (recommended)</SelectItem>
+                <SelectItem value="gemma-4-31b-it">Gemma 4 31B — 1,500 RPD</SelectItem>
+                <SelectItem value="gemma-4-26b-a4b-it">Gemma 4 26B MoE — 1,500 RPD</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="mt-1.5 text-xs" style={{ color: '#9CA3AF' }}>
+              When set, Gemma handles <strong style={{ color: '#6B7280' }}>Chart Insights</strong>,{' '}
+              <strong style={{ color: '#6B7280' }}>Result Refinement</strong>, and{' '}
+              <strong style={{ color: '#6B7280' }}>Relationship Enrichment</strong> — freeing up your
+              primary model's quota for code generation and agent planning.
+            </p>
           </div>
 
           {/* Test / Edit Button */}
@@ -293,7 +325,31 @@ export default function SettingsPage() {
                         }}
                       >
                         <div className="flex flex-col gap-0.5 min-w-0 flex-1 mr-2">
-                          <span className="font-medium text-gray-700 truncate">{entry.operation}</span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-medium text-gray-700 truncate">{entry.operation}</span>
+                            {entry.modelUsed && (
+                              <span
+                                className="flex-shrink-0 font-medium px-1.5 py-0.5 rounded-full"
+                                style={{
+                                  fontSize: '10px',
+                                  backgroundColor: entry.modelUsed.includes('gemma') ? '#FEF3C7' : '#EFF6FF',
+                                  color: entry.modelUsed.includes('gemma') ? '#92400E' : '#1D4ED8',
+                                }}
+                              >
+                                {({
+                                  'gemini-2.5-flash': 'flash',
+                                  'gemini-2.5-flash-lite': 'flash-lite',
+                                  'gemini-2.5-pro': '2.5-pro',
+                                  'gemini-2.0-flash': '2.0-flash',
+                                  'gemini-1.5-flash': '1.5-flash',
+                                  'gemini-3.1-flash-lite-preview': '3.1-lite',
+                                  'gemma-3-27b-it': 'gemma-3-27b',
+                                  'gemma-4-31b-it': 'gemma-4-31b',
+                                  'gemma-4-26b-a4b-it': 'gemma-4-26b',
+                                })[entry.modelUsed] ?? entry.modelUsed}
+                              </span>
+                            )}
+                          </div>
                           <span className="text-gray-400">
                             {(entry.inputTokens + entry.outputTokens).toLocaleString()} tokens
                             {entry.cachedTokens > 0 && (

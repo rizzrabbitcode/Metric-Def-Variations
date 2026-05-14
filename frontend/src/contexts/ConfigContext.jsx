@@ -9,6 +9,7 @@ const CALL_LOG_MAX = 20;
 export function ConfigProvider({ children }) {
   const [apiKey, setApiKey] = useState(localStorage.getItem('gemini_api_key') || '');
   const [selectedModel, setSelectedModel] = useState(localStorage.getItem('gemini_model') || 'gemini-2.5-flash');
+  const [gemmaModel, setGemmaModel] = useState(localStorage.getItem('gemma_model') || '');
   const [configStatus, setConfigStatus] = useState('idle');
   const [configMessage, setConfigMessage] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
@@ -33,6 +34,12 @@ export function ConfigProvider({ children }) {
     }
   }, []);
 
+  // Persist secondary model immediately on change — no re-test required
+  useEffect(() => {
+    if (gemmaModel) localStorage.setItem('gemma_model', gemmaModel);
+    else localStorage.removeItem('gemma_model');
+  }, [gemmaModel]);
+
   const updateTokenUsage = useCallback((newUsage) => {
     if (!newUsage) return;
     const inputCostPer1K = 0.00075;
@@ -52,6 +59,7 @@ export function ConfigProvider({ children }) {
     setCallLog(prev => {
       const entry = {
         operation: newUsage.operation || 'API Call',
+        modelUsed: newUsage.model_used || selectedModel,
         inputTokens: newUsage.inputTokens || 0,
         outputTokens: newUsage.outputTokens || 0,
         cachedTokens: newUsage.cachedTokens || 0,
@@ -61,7 +69,7 @@ export function ConfigProvider({ children }) {
       const updated = [entry, ...prev];
       return updated.slice(0, CALL_LOG_MAX);
     });
-  }, []);
+  }, [selectedModel]);
 
   const clearUsage = useCallback(() => {
     setTokenUsage({
@@ -88,7 +96,7 @@ export function ConfigProvider({ children }) {
       const response = await fetch(`${API}/test-config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ api_key: apiKey, model: selectedModel }),
+        body: JSON.stringify({ api_key: apiKey, model: selectedModel, gemma_model: gemmaModel || undefined }),
       });
       const result = await response.json();
       if (result.success) {
@@ -96,6 +104,8 @@ export function ConfigProvider({ children }) {
         setConfigMessage('Configuration successful! LLM is ready to use.');
         localStorage.setItem('gemini_api_key', apiKey);
         localStorage.setItem('gemini_model', selectedModel);
+        if (gemmaModel) localStorage.setItem('gemma_model', gemmaModel);
+        else localStorage.removeItem('gemma_model');
         setIsConfigLocked(true);
         if (result.token_usage) updateTokenUsage(result.token_usage);
       } else {
@@ -106,7 +116,7 @@ export function ConfigProvider({ children }) {
       setConfigStatus('error');
       setConfigMessage(`❌ ${error.message}`);
     }
-  }, [apiKey, selectedModel, updateTokenUsage]);
+  }, [apiKey, selectedModel, gemmaModel, updateTokenUsage]);
 
   const handleEditConfiguration = useCallback(() => {
     setIsConfigLocked(false);
@@ -124,6 +134,8 @@ export function ConfigProvider({ children }) {
       setApiKey,
       selectedModel,
       setSelectedModel,
+      gemmaModel,
+      setGemmaModel,
       configStatus,
       configMessage,
       showApiKey,

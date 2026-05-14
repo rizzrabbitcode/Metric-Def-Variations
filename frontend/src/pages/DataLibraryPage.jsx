@@ -46,8 +46,12 @@ export default function DataLibraryPage() {
 
   useEffect(() => { fetchSchemas(); }, [fetchSchemas]);
 
-  const handleDeleteSchema = async (schemaId) => {
-    if (!window.confirm('Delete this schema? This cannot be undone.')) return;
+  const handleDeleteSchema = async (schemaId, options = {}) => {
+    const { isDataset } = options;
+    const msg = isDataset
+      ? 'Delete this saved dataset? This cannot be undone.'
+      : 'Delete this schema? This cannot be undone.';
+    if (!window.confirm(msg)) return;
     try {
       await fetch(`${API}/schemas/${schemaId}`, { method: 'DELETE' });
       setSchemas(prev => prev.filter(s => s.id !== schemaId));
@@ -73,13 +77,28 @@ export default function DataLibraryPage() {
     }
   };
 
-  const filtered = schemas
+  const singleFileSchemas = React.useMemo(
+    () => schemas.filter(s => Number(s.file_count) === 1),
+    [schemas]
+  );
+  const multiFileSchemas = React.useMemo(
+    () => schemas.filter(s => Number(s.file_count) !== 1),
+    [schemas]
+  );
+
+  const sortFn = (a, b) => {
+    if (sort === 'name') return (a.name || '').localeCompare(b.name || '');
+    if (sort === 'records') return (b.record_count || 0) - (a.record_count || 0);
+    return new Date(b.created_at) - new Date(a.created_at);
+  };
+
+  const filteredDatasets = singleFileSchemas
     .filter(s => s.name?.toLowerCase().includes(search.toLowerCase()))
-    .sort((a, b) => {
-      if (sort === 'name') return (a.name || '').localeCompare(b.name || '');
-      if (sort === 'records') return (b.record_count || 0) - (a.record_count || 0);
-      return new Date(b.created_at) - new Date(a.created_at);
-    });
+    .sort(sortFn);
+
+  const filteredMulti = multiFileSchemas
+    .filter(s => s.name?.toLowerCase().includes(search.toLowerCase()))
+    .sort(sortFn);
 
   return (
     <div className="min-h-full bg-slate-50 flex flex-col">
@@ -94,6 +113,89 @@ export default function DataLibraryPage() {
       <div className="flex flex-1 min-h-0">
         {/* Full-width grid (side panel removed — click card to navigate to detail page) */}
         <div className="flex-1 px-8 py-8 overflow-y-auto">
+          {!loadingSchemas && schemas.length > 0 && (
+            <div className="flex items-center gap-3 mb-6">
+              <div className="relative flex-1 max-w-xs">
+                <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Search schemas and datasets…"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  className="w-full pl-8 pr-3 py-1.5 text-sm border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                />
+              </div>
+              <select
+                value={sort}
+                onChange={e => setSort(e.target.value)}
+                className="text-sm border border-gray-200 rounded-lg px-2.5 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="date">Newest first</option>
+                <option value="name">Name A–Z</option>
+                <option value="records">Most records</option>
+              </select>
+            </div>
+          )}
+
+          {/* Single-file datasets (same persistence as schemas; reconnect by re-uploading CSV on canvas) */}
+          <section className="mb-10">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 style={{ fontSize: '16px', fontWeight: 600, color: '#111827' }}>Datasets</h2>
+                <p style={{ fontSize: '12px', color: '#6B7280', marginTop: '2px' }}>
+                  Single CSV with quality check and AI metadata — connect on canvas from Upload Data
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/library/datasets/new')}
+                className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium text-white transition-colors"
+                style={{ backgroundColor: '#059669' }}
+              >
+                <Plus size={14} />
+                New dataset
+              </button>
+            </div>
+
+            {!loadingSchemas && singleFileSchemas.length === 0 && (
+              <p className="text-sm text-gray-400 mb-3">No datasets in your library yet. Add one to keep analysis after refresh.</p>
+            )}
+
+            {!loadingSchemas && singleFileSchemas.length > 0 && (
+              <div className="grid gap-4 mb-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
+                <button
+                  type="button"
+                  onClick={() => navigate('/library/datasets/new')}
+                  className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed transition-colors bg-white"
+                  style={{ minHeight: '140px', borderColor: '#D1D5DB' }}
+                  onMouseOver={e => { e.currentTarget.style.borderColor = '#059669'; }}
+                  onMouseOut={e => { e.currentTarget.style.borderColor = '#D1D5DB'; }}
+                >
+                  <div className="w-10 h-10 rounded-full flex items-center justify-center mb-2" style={{ backgroundColor: '#ECFDF5' }}>
+                    <Plus size={20} style={{ color: '#059669' }} />
+                  </div>
+                  <span style={{ fontSize: '13px', color: '#6B7280' }}>Add dataset</span>
+                </button>
+                {filteredDatasets.map(schema => (
+                  <SchemaCard
+                    key={schema.id}
+                    schema={schema}
+                    kind="dataset"
+                    isSelected={false}
+                    onSelect={() => navigate(`/library/schemas/${schema.id}`)}
+                    onDelete={() => handleDeleteSchema(schema.id, { isDataset: true })}
+                    onRename={(newName) => handleRenameSchema(schema.id, newName)}
+                  />
+                ))}
+                {filteredDatasets.length === 0 && search && (
+                  <div className="col-span-full text-center py-6 text-gray-400 text-sm">
+                    No datasets match "{search}"
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
           {/* Schemas Section */}
           <section className="mb-10">
             <div className="flex items-center justify-between mb-4">
@@ -113,31 +215,6 @@ export default function DataLibraryPage() {
               </button>
             </div>
 
-            {/* Search + Sort bar */}
-            {!loadingSchemas && schemas.length > 0 && (
-              <div className="flex items-center gap-3 mb-4">
-                <div className="relative flex-1 max-w-xs">
-                  <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-                  <input
-                    type="text"
-                    placeholder="Search schemas…"
-                    value={search}
-                    onChange={e => setSearch(e.target.value)}
-                    className="w-full pl-8 pr-3 py-1.5 text-sm border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                  />
-                </div>
-                <select
-                  value={sort}
-                  onChange={e => setSort(e.target.value)}
-                  className="text-sm border border-gray-200 rounded-lg px-2.5 py-1.5 bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                >
-                  <option value="date">Newest first</option>
-                  <option value="name">Name A–Z</option>
-                  <option value="records">Most records</option>
-                </select>
-              </div>
-            )}
-
             {loadingSchemas ? (
               <SchemasGridSkeleton />
             ) : (
@@ -156,18 +233,19 @@ export default function DataLibraryPage() {
                   <span style={{ fontSize: '13px', color: '#6B7280' }}>Create new schema</span>
                 </button>
 
-                {filtered.map(schema => (
+                {filteredMulti.map(schema => (
                   <SchemaCard
                     key={schema.id}
                     schema={schema}
+                    kind="schema"
                     isSelected={false}
                     onSelect={() => navigate(`/library/schemas/${schema.id}`)}
-                    onDelete={() => handleDeleteSchema(schema.id)}
+                    onDelete={() => handleDeleteSchema(schema.id, { isDataset: false })}
                     onRename={(newName) => handleRenameSchema(schema.id, newName)}
                   />
                 ))}
 
-                {filtered.length === 0 && search && (
+                {filteredMulti.length === 0 && search && (
                   <div className="col-span-full text-center py-8 text-gray-400 text-sm">
                     No schemas match "{search}"
                   </div>
@@ -212,7 +290,7 @@ export default function DataLibraryPage() {
 
 // ─── Schema card tile ──────────────────────────────────────────────────────────
 
-function SchemaCard({ schema, isSelected, onSelect, onDelete, onRename }) {
+function SchemaCard({ schema, kind = 'schema', isSelected, onSelect, onDelete, onRename }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(schema.name || 'Untitled Schema');
   const inputRef = useRef(null);
@@ -250,8 +328,11 @@ function SchemaCard({ schema, isSelected, onSelect, onDelete, onRename }) {
       }}
     >
       <div className="p-4 flex items-start gap-3">
-        <div className="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0" style={{ backgroundColor: '#EFF6FF' }}>
-          <FileText size={16} style={{ color: '#2563EB' }} />
+        <div
+          className="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0"
+          style={{ backgroundColor: kind === 'dataset' ? '#ECFDF5' : '#EFF6FF' }}
+        >
+          <FileText size={16} style={{ color: kind === 'dataset' ? '#059669' : '#2563EB' }} />
         </div>
         <div className="min-w-0 flex-1">
           {editing ? (
@@ -281,6 +362,11 @@ function SchemaCard({ schema, isSelected, onSelect, onDelete, onRename }) {
       </div>
 
       <div className="px-4 pb-3 flex items-center gap-3 flex-wrap">
+        {kind === 'dataset' && (
+          <span className="flex items-center gap-1 text-xs font-medium text-emerald-800 bg-emerald-50 rounded px-2 py-0.5 border border-emerald-100">
+            Dataset
+          </span>
+        )}
         <span className="flex items-center gap-1 text-xs text-gray-500 bg-gray-50 rounded px-2 py-0.5 border border-gray-100">
           <Table size={10} />
           {schema.file_count || 0} {schema.file_count === 1 ? 'file' : 'files'}

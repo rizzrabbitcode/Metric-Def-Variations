@@ -112,9 +112,10 @@ export class TransformCardShape extends BaseBoxShapeUtil {
       const handleTransform = useCallback(async () => {
         if (!localPrompt.trim() || !chartId) return;
         
-        // Get API key from localStorage if not in props
+        // Get API key and model settings from localStorage if not in props
         const currentApiKey = apiKey || localStorage.getItem('gemini_api_key');
         const currentModel = model || localStorage.getItem('gemini_model') || 'gemini-2.5-flash';
+        const currentGemmaModel = localStorage.getItem('gemma_model') || '';
         
         if (!currentApiKey) {
           editor.updateShape({
@@ -149,7 +150,8 @@ export class TransformCardShape extends BaseBoxShapeUtil {
               chart_id: chartId,
               user_prompt: localPrompt,
               api_key: currentApiKey,
-              model: currentModel
+              model: currentModel,
+              gemma_model: currentGemmaModel
             })
           });
           

@@ -31,7 +31,7 @@ export default function SchemaPicker({ user, onConnected, showToast, onLoadDatas
     fetch(`${API}/schemas?user_id=${encodeURIComponent(user.id)}`)
       .then(r => r.ok ? r.json() : { data: [] })
       .then(async data => {
-        const list = data.data || [];
+        const list = (data.data || []).filter(s => Number(s.file_count) !== 1);
         setSchemas(list);
         // Probe which merged datasets are still alive in this session
         const live = new Set();
@@ -67,17 +67,26 @@ export default function SchemaPicker({ user, onConnected, showToast, onLoadDatas
         }
 
         if (!data.success) {
-          const files = (data.missing_files || []).join(', ');
-          showToast?.(
-            `Upload these CSV files first, then connect: ${files}`,
-            'error'
-          );
+          const missing = data.missing_files || [];
+          const files = missing.join(', ');
+          const hint = data.expected_norm ? ` (${data.expected_norm})` : '';
+          const msg = data.reason === 'dataset_not_loaded_in_session'
+            ? (
+                missing.length === 1
+                  ? `Library file not loaded in this canvas session. Upload and reconnect: ${files}${hint}`
+                  : `Library files not loaded in this canvas session. Upload and reconnect: ${files}${hint}`
+              )
+            : (
+                missing.length === 1
+                  ? `Upload this file on the canvas first, then connect: ${files}${hint}`
+                  : `Upload these CSV files on the canvas first, then connect: ${files}${hint}`
+              );
+          showToast?.(msg, 'error');
           return;
         }
 
-        // Pass resolved relationships to App so cross-table queries work in Ask mode
         onRelationshipsConnected?.(data.resolved_relationships || [], data.source_datasets || []);
-        onConnected?.(schema.name);
+        onConnected?.(schema.name, schema.id);
         return;
       }
 
@@ -93,7 +102,7 @@ export default function SchemaPicker({ user, onConnected, showToast, onLoadDatas
       }
       const meta = await res.json();
       onLoadDataset?.(meta);
-      onConnected?.(schema.name);
+      onConnected?.(schema.name, schema.id);
     } catch (err) {
       showToast?.(err.message, 'error');
     } finally {
@@ -117,16 +126,24 @@ export default function SchemaPicker({ user, onConnected, showToast, onLoadDatas
         <div className="w-12 h-12 rounded-full flex items-center justify-center" style={{ backgroundColor: '#F3F4F6' }}>
           <Plug size={20} style={{ color: '#9CA3AF' }} />
         </div>
-        <p className="text-sm font-semibold text-gray-700">No schemas yet</p>
+        <p className="text-sm font-semibold text-gray-700">No multi-file schemas yet</p>
         <p className="text-xs text-gray-400 max-w-[200px]">
-          Create a schema in Data Library to connect it here.
+          Create a joined schema in Data Library, or connect a single-file dataset from Connect dataset.
         </p>
-        <button
-          onClick={() => navigate('/library/schemas/new')}
-          className="mt-1 text-xs font-medium text-blue-600 hover:underline"
-        >
-          Create your first schema →
-        </button>
+        <div className="flex flex-col gap-1 mt-1">
+          <button
+            onClick={() => navigate('/library/datasets/new')}
+            className="text-xs font-medium text-emerald-600 hover:underline"
+          >
+            Add dataset (single CSV) →
+          </button>
+          <button
+            onClick={() => navigate('/library/schemas/new')}
+            className="text-xs font-medium text-blue-600 hover:underline"
+          >
+            New multi-file schema →
+          </button>
+        </div>
       </div>
     );
   }
@@ -138,7 +155,7 @@ export default function SchemaPicker({ user, onConnected, showToast, onLoadDatas
         <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
         <input
           type="text"
-          placeholder="Search schemas…"
+          placeholder="Search multi-file schemas…"
           value={search}
           onChange={e => setSearch(e.target.value)}
           className="w-full pl-8 pr-3 py-1.5 text-sm border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -162,12 +179,22 @@ export default function SchemaPicker({ user, onConnected, showToast, onLoadDatas
         )}
       </div>
 
-      <button
-        onClick={() => navigate('/library/schemas/new')}
-        className="text-xs text-blue-600 hover:underline text-center mt-1"
-      >
-        + Create a new schema in Data Library
-      </button>
+      <div className="flex flex-col gap-1 mt-1">
+        <button
+          type="button"
+          onClick={() => navigate('/library/datasets/new')}
+          className="text-xs text-emerald-600 hover:underline text-center"
+        >
+          + Add dataset in Data Library
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('/library/schemas/new')}
+          className="text-xs text-blue-600 hover:underline text-center"
+        >
+          + Create a new schema in Data Library
+        </button>
+      </div>
     </div>
   );
 }

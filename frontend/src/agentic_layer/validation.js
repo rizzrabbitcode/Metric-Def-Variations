@@ -11,8 +11,16 @@ import { ACTION_TYPES, POSITION_TYPES } from './types';
  */
 export const CreateChartActionSchema = z.object({
   type: z.literal(ACTION_TYPES.CREATE_CHART),
-  dimensions: z.array(z.string()).min(1, "At least one dimension required"),
-  measures: z.array(z.string()).min(1, "At least one measure required"),
+  // user_request drives /smart-chart — must be preserved through validation
+  user_request: z.string().optional(),
+  // dimensions/measures are now hint fields when user_request is present
+  dimensions: z.array(z.string()).optional(),
+  measures: z.array(z.string()).optional(),
+  top_k: z.object({
+    k: z.number(),
+    by: z.string().optional(),
+    order: z.enum(['asc', 'desc']).optional(),
+  }).optional(),
   chartType: z.string().optional(),
   position: z.enum([
     POSITION_TYPES.CENTER,
@@ -24,7 +32,7 @@ export const CreateChartActionSchema = z.object({
   agg: z.string().optional(),
   filters: z.record(z.array(z.string())).optional(),
   sort_order: z.string().optional(),
-  transform_prompt: z.string().optional(),
+  transform_prompt: z.string().nullable().optional(),
   reasoning: z.string()
 });
 
@@ -110,6 +118,8 @@ export const CreateDashboardActionSchema = z.object({
   layoutStrategy: z.enum(['grid', 'hero', 'flow', 'comparison', 'kpi-dashboard']).optional(),
   elements: z.array(z.object({
     type: z.enum(['chart', 'kpi', 'insight']),
+    // user_request drives /smart-chart for individual dashboard elements
+    user_request: z.string().optional(),
     datasetId: z.string().optional(),
     dimensions: z.array(z.string()).optional(),
     measures: z.array(z.string()).optional(),
@@ -118,10 +128,15 @@ export const CreateDashboardActionSchema = z.object({
     formatted_value: z.string().optional(),
     text: z.string().optional(),
     chartType: z.string().optional(),
+    top_k: z.object({
+      k: z.number(),
+      by: z.string().optional(),
+      order: z.enum(['asc', 'desc']).optional(),
+    }).optional(),
     agg: z.string().optional(),
     filters: z.record(z.array(z.string())).optional(),
     sort_order: z.string().optional(),
-    transform_prompt: z.string().optional(),
+    transform_prompt: z.string().nullable().optional(),
     reasoning: z.string().optional()
   })),
   analyses_detail: z.array(z.object({
@@ -271,6 +286,32 @@ export const SmartPlaceSchema = z.object({
 });
 
 /**
+ * Schema for create_analysis_path action.
+ * Emitted by /analysis-path SSE endpoint — carries pre-executed steps ready for canvas rendering.
+ */
+export const CreateAnalysisPathSchema = z.object({
+  type: z.literal(ACTION_TYPES.CREATE_ANALYSIS_PATH),
+  narrative: z.string(),
+  steps: z.array(z.object({
+    step_id:       z.number(),
+    step_type:     z.enum(['metric_summary', 'dimension_breakdown', 'time_comparison', 'driver_analysis', 'insight_note']),
+    title:         z.string(),
+    // metric_summary fields
+    kpi_value:     z.number().optional(),
+    kpi_formatted: z.string().optional(),
+    kpi_delta:     z.string().nullable().optional(),
+    // chart step fields
+    chart_type:    z.string().optional(),
+    datasetId:     z.string().optional(),
+    dimensions:    z.array(z.string()).optional(),
+    measures:      z.array(z.string()).optional(),
+    // insight_note fields
+    content:       z.string().optional(),
+  })),
+  reasoning: z.string().optional(),
+});
+
+/**
  * Union schema for any agent action
  */
 export const AgentActionSchema = z.union([
@@ -292,7 +333,8 @@ export const AgentActionSchema = z.union([
   HighlightShapeSchema,
   AlignShapesSchema,
   DistributeShapesSchema,
-  SmartPlaceSchema
+  SmartPlaceSchema,
+  CreateAnalysisPathSchema,
 ]);
 
 /**
@@ -303,6 +345,48 @@ export const AgentResponseSchema = z.object({
   reasoning: z.string()
 });
 
+// Valid position values per action type
+const CHART_POSITIONS   = new Set(['center', 'right_of_chart', 'below_chart', 'auto']);
+const DEFAULT_POSITIONS = new Set(['center', 'right_of_chart', 'below_chart']);
+
+/**
+ * Coerce a position value to the nearest valid option.
+ * Returns 'center' when the value is unrecognised.
+ */
+function normalisePosition(pos, allowAuto = false) {
+  if (!pos) return 'center';
+  const allowed = allowAuto ? CHART_POSITIONS : DEFAULT_POSITIONS;
+  if (allowed.has(pos)) return pos;
+  // Best-effort mapping for common LLM hallucinations
+  if (pos === 'left' || pos === 'top' || pos === 'inline') return 'center';
+  if (pos === 'right') return 'right_of_chart';
+  if (pos === 'below' || pos === 'bottom') return 'below_chart';
+  return 'center';
+}
+
+/**
+ * Pre-process an actions array to fix known LLM hallucinations before strict
+ * Zod validation.  Mutates a deep clone — never touches the original.
+ */
+function sanitiseActions(response) {
+  if (!response?.actions) return response;
+  const cloned = JSON.parse(JSON.stringify(response));
+  cloned.actions = cloned.actions.map(action => {
+    if (!action || typeof action !== 'object') return action;
+    // Normalise position on actions that carry one
+    if ('position' in action) {
+      const allowAuto = action.type === 'create_chart';
+      action.position = normalisePosition(action.position, allowAuto);
+    }
+    // Ensure reasoning is always a string
+    if (action.reasoning === undefined || action.reasoning === null) {
+      action.reasoning = '';
+    }
+    return action;
+  });
+  return cloned;
+}
+
 /**
  * Validate agent response structure
  * @param {Object} response - Agent response to validate
@@ -310,7 +394,7 @@ export const AgentResponseSchema = z.object({
  * @throws {ZodError} If validation fails
  */
 export function validateActions(response) {
-  return AgentResponseSchema.parse(response);
+  return AgentResponseSchema.parse(sanitiseActions(response));
 }
 
 /**
@@ -320,7 +404,7 @@ export function validateActions(response) {
  */
 export function validateActionsSafe(response) {
   try {
-    const validated = AgentResponseSchema.parse(response);
+    const validated = AgentResponseSchema.parse(sanitiseActions(response));
     return {
       success: true,
       data: validated

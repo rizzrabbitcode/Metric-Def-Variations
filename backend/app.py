@@ -8,6 +8,7 @@ import numpy as np
 import io
 import uuid
 import re
+import unicodedata
 import ast
 import operator
 import json
@@ -48,13 +49,20 @@ app = FastAPI(title="Chart Fusion Backend")
 #     allow_headers=["*"],
 # )
 
+_cors_extra = [o.strip() for o in os.getenv("CORS_EXTRA_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:3000",  # Local development
-        "https://dfusenew.onrender.com",  # Your actual frontend URL
-        "https://dfusenew-backend.onrender.com"   # Backend URL
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://dfusenew.onrender.com",
+        "https://dfusenew-backend.onrender.com",
+        *_cors_extra,
     ],
+    # Covers any dev port when using localhost vs 127.0.0.1 (browser treats them as different origins).
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -591,11 +599,16 @@ class SchemaCreateRequest(BaseModel):
     record_count: int = 0
     relationships: Optional[List[dict]] = []
     merged_dataset_id: Optional[str] = None
+    # Single-CSV library: analysis, quality, source_filename, etc. (persisted with schema row)
+    library_snapshot: Optional[Dict[str, Any]] = None
+    # Multi-file: optional map original filename -> { preview_table, preview_truncated } for offline visualize
+    source_previews: Optional[Dict[str, Any]] = None
 
 class SchemaUpdateRequest(BaseModel):
     name: Optional[str] = None
     relationships: Optional[List[dict]] = None
     merged_dataset_id: Optional[str] = None
+    library_snapshot: Optional[Dict[str, Any]] = None
 
 @app.get("/schemas")
 async def list_schemas(user_id: str):
@@ -622,14 +635,19 @@ async def create_schema(req: SchemaCreateRequest):
     """Save a new schema record after flat-table creation. Falls back to local JSON store."""
     if supabase:
         try:
-            result = supabase.table("schemas").insert({
+            insert_row: Dict[str, Any] = {
                 "user_id": req.user_id,
                 "name": req.name,
                 "file_count": req.file_count,
                 "record_count": req.record_count,
                 "relationships": req.relationships or [],
                 "merged_dataset_id": req.merged_dataset_id,
-            }).execute()
+            }
+            if req.library_snapshot is not None:
+                insert_row["library_snapshot"] = req.library_snapshot
+            if req.source_previews is not None:
+                insert_row["source_previews"] = req.source_previews
+            result = supabase.table("schemas").insert(insert_row).execute()
             if result.data:
                 return {"success": True, "data": result.data[0]}
             raise HTTPException(status_code=500, detail="Insert returned no data")
@@ -652,6 +670,10 @@ async def create_schema(req: SchemaCreateRequest):
         "created_at": now,
         "updated_at": now,
     }
+    if req.library_snapshot is not None:
+        record["library_snapshot"] = req.library_snapshot
+    if req.source_previews is not None:
+        record["source_previews"] = req.source_previews
     _local_store.setdefault("schemas", {})[record["id"]] = record
     _save_local_store(_local_store)
     print(f"✅ Schema saved to local store: {record['name']} ({record['id']})")
@@ -677,6 +699,21 @@ async def get_schema(schema_id: str):
     if not record:
         raise HTTPException(status_code=404, detail="Schema not found")
     return {"success": True, "data": record}
+
+def _norm_upload_filename(name: str) -> str:
+    """Normalise upload filename for robust session matching (case, extension, unicode, separators)."""
+    if not name or not isinstance(name, str):
+        return ""
+    s = unicodedata.normalize("NFKC", name).strip()
+    if s.startswith("\ufeff"):
+        s = s.lstrip("\ufeff")
+    s = s.replace("\\", "/").split("/")[-1]
+    s = re.sub(r"\.(csv|xlsx?)$", "", s, flags=re.IGNORECASE)
+    s = s.lower()
+    # Treat _, -, and repeated spaces as equivalent separators.
+    s = re.sub(r"[\s_-]+", " ", s).strip()
+    return s
+
 
 @app.post("/schemas/{schema_id}/connect")
 async def connect_schema_to_session(schema_id: str):
@@ -707,6 +744,71 @@ async def connect_schema_to_session(schema_id: str):
         raise HTTPException(status_code=404, detail="Schema not found")
 
     relationships = schema_record.get("relationships") or []
+    library_snapshot = schema_record.get("library_snapshot") or {}
+    file_count = int(schema_record.get("file_count") or 0)
+
+    # ── Single-table library row: reconnect by filename + restore AI metadata ─
+    if file_count == 1 and not relationships and library_snapshot.get("source_filename"):
+        source_fn = str(library_snapshot["source_filename"]).strip()
+        session_by_norm: Dict[str, str] = {}
+        for did, meta in DATASET_METADATA.items():
+            if did in MERGED_DATASETS:
+                continue
+            fname = meta.get("filename") or meta.get("dataset_name") or ""
+            session_by_norm[_norm_upload_filename(fname)] = did
+        key = _norm_upload_filename(source_fn)
+        did = session_by_norm.get(key)
+        if not did:
+            stem = str(schema_record.get("name") or "").strip()
+            for candidate in (stem, f"{stem}.csv", f"{stem}.xlsx", f"{stem}.xls"):
+                if not candidate.strip():
+                    continue
+                did = session_by_norm.get(_norm_upload_filename(candidate))
+                if did:
+                    break
+        if not did:
+            print(
+                f"⚠️  /schemas/{schema_id}/connect: single-file schema not in session: "
+                f"raw='{source_fn}', norm='{key}', known={list(session_by_norm.keys())[:8]}"
+            )
+            return {
+                "success": False,
+                "reason": "dataset_not_loaded_in_session",
+                "missing_files": [source_fn],
+                "expected_norm": key,
+            }
+
+        analysis = library_snapshot.get("analysis")
+        if isinstance(analysis, dict) and analysis:
+            existing = DATASET_METADATA.get(did, {})
+            merged_analysis = dict(analysis)
+            for key in ("filename", "upload_timestamp", "file_type"):
+                if key in existing:
+                    merged_analysis[key] = existing[key]
+            DATASET_METADATA[did] = merged_analysis
+
+        df = DATASETS.get(did)
+        meta = DATASET_METADATA.get(did, {})
+        cat  = _categorize_columns(df) if df is not None else {"dimensions": [], "measures": []}
+        dims = cat["dimensions"]
+        meas = cat["measures"]
+        source_datasets = [{
+            "id": did,
+            "runtime_dataset_id": did,
+            "filename": meta.get("filename") or source_fn,
+            "dimensions": dims,
+            "measures": meas,
+            "rows": len(df) if df is not None else 0,
+            "isMerged": False,
+        }]
+        print(f"✅ /schemas/{schema_id}/connect: single-file library schema — {source_fn}")
+        return {
+            "success": True,
+            "source_datasets": source_datasets,
+            "resolved_relationships": [],
+            "schema_name": schema_record.get("name", ""),
+        }
+
     if not relationships:
         raise HTTPException(status_code=400, detail="Schema has no relationships defined.")
 
@@ -719,22 +821,18 @@ async def connect_schema_to_session(schema_id: str):
         if rel.get("dataset_b_name"):
             source_names.add(rel["dataset_b_name"].strip())
 
-    def _norm(name: str) -> str:
-        """Normalise filename for matching: lowercase, strip .csv/.xlsx extension."""
-        return re.sub(r'\.(csv|xlsx?)$', '', name.strip().lower())
-
     # ── 3. Match source names to current session datasets ─────────────────────
     session_by_norm: Dict[str, str] = {}  # normalised_name → dataset_id
     for did, meta in DATASET_METADATA.items():
         if did in MERGED_DATASETS:
             continue  # skip merged pseudo-datasets
         fname = meta.get("filename") or meta.get("dataset_name") or ""
-        session_by_norm[_norm(fname)] = did
+        session_by_norm[_norm_upload_filename(fname)] = did
 
     resolved: Dict[str, str] = {}   # original_name → current_session_dataset_id
     missing: List[str] = []
     for name in source_names:
-        sid = session_by_norm.get(_norm(name))
+        sid = session_by_norm.get(_norm_upload_filename(name))
         if sid:
             resolved[name] = sid
         else:
@@ -742,7 +840,11 @@ async def connect_schema_to_session(schema_id: str):
 
     if missing:
         print(f"⚠️  /schemas/{schema_id}/connect: missing files in session: {missing}")
-        return {"success": False, "missing_files": missing}
+        return {
+            "success": False,
+            "reason": "dataset_not_loaded_in_session",
+            "missing_files": missing,
+        }
 
     print(f"✅ /schemas/{schema_id}/connect: all source files resolved — {list(resolved.keys())}")
 
@@ -751,8 +853,8 @@ async def connect_schema_to_session(schema_id: str):
     for rel in relationships:
         a_name = rel.get("dataset_a_name", "")
         b_name = rel.get("dataset_b_name", "")
-        new_a_id = resolved.get(a_name.strip()) or resolved.get(_norm(a_name))
-        new_b_id = resolved.get(b_name.strip()) or resolved.get(_norm(b_name))
+        new_a_id = resolved.get(a_name.strip()) or resolved.get(_norm_upload_filename(a_name))
+        new_b_id = resolved.get(b_name.strip()) or resolved.get(_norm_upload_filename(b_name))
         if not new_a_id or not new_b_id:
             continue
         resolved_rels.append({
@@ -781,12 +883,12 @@ async def connect_schema_to_session(schema_id: str):
     for name, did in resolved.items():
         df   = DATASETS.get(did)
         meta = DATASET_METADATA.get(did, {})
-        dims = [c for c in (df.columns if df is not None else [])
-                if df is not None and (df[c].dtype == object or str(df[c].dtype).startswith("datetime"))]
-        meas = [c for c in (df.columns if df is not None else [])
-                if df is not None and df[c].dtype in ["int64", "float64"]]
+        cat  = _categorize_columns(df) if df is not None else {"dimensions": [], "measures": []}
+        dims = cat["dimensions"]
+        meas = cat["measures"]
         source_datasets.append({
             "id":         did,
+            "runtime_dataset_id": did,
             "filename":   meta.get("filename") or name,
             "dimensions": dims,
             "measures":   meas,
@@ -820,6 +922,8 @@ async def update_schema(schema_id: str, req: SchemaUpdateRequest):
                 updates["relationships"] = req.relationships
             if req.merged_dataset_id is not None:
                 updates["merged_dataset_id"] = req.merged_dataset_id
+            if req.library_snapshot is not None:
+                updates["library_snapshot"] = req.library_snapshot
             result = supabase.table("schemas").update(updates).eq("id", schema_id).execute()
             if not result.data:
                 raise HTTPException(status_code=404, detail="Schema not found")
@@ -840,6 +944,12 @@ async def update_schema(schema_id: str, req: SchemaUpdateRequest):
         record["relationships"] = req.relationships
     if req.merged_dataset_id is not None:
         record["merged_dataset_id"] = req.merged_dataset_id
+    if req.library_snapshot is not None:
+        prev_snap = record.get("library_snapshot") or {}
+        if isinstance(prev_snap, dict) and isinstance(req.library_snapshot, dict):
+            record["library_snapshot"] = {**prev_snap, **req.library_snapshot}
+        else:
+            record["library_snapshot"] = req.library_snapshot
     record["updated_at"] = now
     _save_local_store(_local_store)
     return {"success": True, "data": record}
@@ -860,6 +970,7 @@ async def delete_schema(schema_id: str):
     _save_local_store(_local_store)
     return {"success": True}
 
+
 # -----------------------
 # Models
 # -----------------------
@@ -867,6 +978,7 @@ class ChartCreate(BaseModel):
     dataset_id: str
     dimensions: List[str] = []
     measures: List[str] = []
+    top_k: Optional[Dict[str, Any]] = None
     agg: str = "sum"  # future: support more
     title: Optional[str] = None
     table: Optional[List[Dict[str, Any]]] = None  # Pre-computed table for synthetic dimensions
@@ -880,6 +992,7 @@ class SmartChartRequest(BaseModel):
     dataset_id: Optional[str] = None      # Optional hint — falls back to all loaded datasets
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class FuseRequest(BaseModel):
     chart1_id: str
@@ -891,6 +1004,7 @@ class FuseWithAIRequest(BaseModel):
     user_goal: str
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class ChartTableRequest(BaseModel):
     chart_id: str
@@ -918,6 +1032,7 @@ class AIExploreRequest(BaseModel):
     user_query: str
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
     confirmed_relationships: Optional[List[Dict[str, Any]]] = None  # Cross-dataset schema links
 
 class ChartTransformRequest(BaseModel):
@@ -926,32 +1041,44 @@ class ChartTransformRequest(BaseModel):
     user_prompt: str
     api_key: str
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class MetricCalculationRequest(BaseModel):
     user_query: str
     dataset_id: str
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class ConfigTestRequest(BaseModel):
     api_key: str
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class DatasetAnalysisRequest(BaseModel):
     dataset_id: str
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class DatasetMetadataSaveRequest(BaseModel):
     dataset_id: str
     dataset_summary: str
     column_descriptions: Dict[str, str]
+    dimensions: Optional[List[str]] = None
+    measures: Optional[List[str]] = None
+
+
+class ColumnTypesUpdate(BaseModel):
+    dimensions: List[str]
+    measures: List[str]
 
 class ChartSuggestionRequest(BaseModel):
     dataset_id: str
     goal: str
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
     num_charts: Optional[int] = 4  # Default 4 for backward compatibility, min 1, max 5
 
 class ChartSuggestion(BaseModel):
@@ -983,20 +1110,25 @@ class AgentQueryRequest(BaseModel):
     dataset_id: str
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
     mode: str = "canvas"  # 'canvas' or 'ask'
     analysis_type: str = "detailed"  # 'raw' or 'detailed' (Ask mode only)
     session_id: Optional[str] = None  # Persistent session for conversation memory
     conversation_history: Optional[List[Dict[str, Any]]] = None  # Previous turns from client
     confirmed_relationships: Optional[List[Dict[str, Any]]] = None  # Cross-dataset schema links
+    flow_type: Optional[str] = "correlation"  # Analysis path template: 'correlation' | 'trend' | 'pareto'
+    schema_id: Optional[str] = None  # Schema ID for semantic metric injection
 
 class EnrichRelationshipsRequest(BaseModel):
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class BatchAnalyzeRequest(BaseModel):
     dataset_ids: Optional[List[str]] = None  # None = all loaded source datasets
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 class ConfirmRelationshipsRequest(BaseModel):
     decisions: Dict[str, str]  # {link_id: "accepted" | "rejected"}
@@ -1211,45 +1343,67 @@ def _safe_eval(expr: str) -> float:
     except Exception as e:
         raise ValueError(f"Invalid expression: {str(e)}")
 
+# Keywords that, when found anywhere in a column name, force it to measure regardless of dtype/cardinality.
+_FORCE_MEASURE_NAMES = {
+    "quantity", "qty", "amount", "revenue", "price", "total", "count",
+    "rate", "percent", "ratio", "sales", "cost", "profit", "value",
+    "score", "avg", "average", "sum", "budget", "spend", "income",
+    "loss", "gain", "margin", "fee", "salary", "weight", "distance", "age",
+}
+# Keywords that, when found anywhere in a column name, force it to dimension regardless of dtype/cardinality.
+_FORCE_DIMENSION_NAMES = {
+    "id", "code", "postal", "zip", "phone", "fax", "sku",
+    "number", "no", "num", "category", "type", "status",
+    "region", "country", "city", "state", "gender", "department", "location",
+}
+
+
 def _categorize_columns(df: pd.DataFrame) -> Dict[str, List[str]]:
     """
     Column Categorization Helper
     Automatically categorizes DataFrame columns into dimensions (categorical) and measures (numeric).
-    Uses heuristics to distinguish between numeric dimensions (e.g., Year) and true measures.
-    
-    Args:
-        df: Pandas DataFrame to analyze
-    
-    Returns:
-        Dictionary with 'dimensions' and 'measures' lists
-    
-    Logic:
-        - Numeric columns with <10% unique values and <20 unique total -> dimension
-        - Other numeric columns -> measures
-        - Non-numeric columns -> dimensions
+
+    Priority order per column:
+      1. Non-numeric dtype                                         → dimension
+      2. Column name contains a _FORCE_MEASURE_NAMES keyword       → measure
+      3. Column name contains a _FORCE_DIMENSION_NAMES keyword     → dimension
+      4. Numeric integer with <10% unique values and <20 unique   → dimension (Year, Month, etc.)
+      5. Fallback                                                  → measure
     """
     dimensions = []
     measures = []
-    
+
     for col in df.columns:
-        # Check if column contains numeric data
-        if df[col].dtype in ['int64', 'int32', 'float64', 'float32', 'int', 'float']:
-            # Additional check: if all values are integers and there are few unique values,
-            # it might be a categorical dimension (like year, month, etc.)
-            unique_count = df[col].nunique()
-            total_count = len(df[col].dropna())
-            
-            # If less than 10% unique values and all integers, treat as dimension
-            if (unique_count / total_count < 0.1 and 
-                unique_count < 20 and 
-                df[col].dtype in ['int64', 'int32', 'int']):
-                dimensions.append(col)
-            else:
-                measures.append(col)
-        else:
-            # Non-numeric columns are dimensions
+        col_lower = col.lower()
+
+        # 1. Non-numeric dtype → always dimension
+        if not pd.api.types.is_numeric_dtype(df[col]):
             dimensions.append(col)
-    
+            continue
+
+        # 2. Keyword-forced measure (e.g. "quantity", "price")
+        if any(k in col_lower for k in _FORCE_MEASURE_NAMES):
+            measures.append(col)
+            continue
+
+        # 3. Keyword-forced dimension (e.g. "postal", "zip", "sku")
+        if any(k in col_lower for k in _FORCE_DIMENSION_NAMES):
+            dimensions.append(col)
+            continue
+
+        # 4. Low-cardinality integer heuristic → dimension (e.g. Year, Month)
+        unique_count = df[col].nunique()
+        total_count = len(df[col].dropna())
+        if (total_count > 0
+                and unique_count / total_count < 0.1
+                and unique_count < 20
+                and pd.api.types.is_integer_dtype(df[col])):
+            dimensions.append(col)
+            continue
+
+        # 5. Fallback → measure
+        measures.append(col)
+
     return {"dimensions": dimensions, "measures": measures}
 
 def _clean_dataframe_for_json(df: pd.DataFrame) -> pd.DataFrame:
@@ -1341,6 +1495,28 @@ def _agg(df: pd.DataFrame, dimensions: List[str], measures: List[str], agg: str 
         grouped = _apply_sort_order(grouped, dimensions[0], sort_order, measure_col)
     
     return grouped
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
+
+
+def _apply_top_k_runtime(table: pd.DataFrame, top_k: Optional[Dict[str, Any]], measures: List[str]) -> pd.DataFrame:
+    if not top_k:
+        return table
+    try:
+        k = int(top_k.get("k", 0))
+    except Exception:
+        raise HTTPException(status_code=400, detail="top_k.k must be an integer")
+    if k <= 0:
+        return table
+    by = top_k.get("by") or (measures[0] if measures else None)
+    if not by:
+        return table.head(k).reset_index(drop=True)
+    if by not in table.columns:
+        raise HTTPException(status_code=400, detail=f"top_k.by column not found: {by}")
+    order = str(top_k.get("order", "desc")).lower()
+    asc = order == "asc"
+    return table.sort_values(by=by, ascending=asc).head(k).reset_index(drop=True)
 
 
 def _apply_sort_order(df: pd.DataFrame, dimension_col: str, sort_order: str, measure_col: str = None) -> pd.DataFrame:
@@ -2016,7 +2192,7 @@ async def enrich_relationships(request: EnrichRelationshipsRequest):
 
     try:
         from gemini_llm import GeminiDataFormulator
-        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
 
         links_text = "\n".join([
             f"- Link {i+1}: {l['dataset_a_name']}.{l['col_a']} → {l['dataset_b_name']}.{l['col_b']} "
@@ -2171,7 +2347,7 @@ async def batch_analyze(request: BatchAnalyzeRequest):
     if request.api_key:
         try:
             from gemini_llm import GeminiDataFormulator
-            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
 
             # Build dataset blocks (cap at 3 sample rows, 3 sample values per col)
             dataset_blocks = []
@@ -2400,15 +2576,11 @@ async def confirm_relationships(request: ConfirmRelationshipsRequest):
                 merged_id = str(uuid.uuid4())
                 DATASETS[merged_id] = merged_df
 
-                # Infer dimensions / measures from dtypes
-                dimensions = [
-                    c for c in merged_df.columns
-                    if merged_df[c].dtype == object or str(merged_df[c].dtype).startswith("datetime")
-                ]
-                measures = [
-                    c for c in merged_df.columns
-                    if merged_df[c].dtype in ["int64", "float64"]
-                ]
+                # Infer dimensions / measures using the shared categorization helper
+                # so all dtype variants (Int64, float32, etc.) are handled consistently.
+                _cat       = _categorize_columns(merged_df)
+                dimensions = _cat["dimensions"]
+                measures   = _cat["measures"]
                 filename = " + ".join(source_names)
 
                 MERGED_DATASETS[merged_id] = {
@@ -2455,60 +2627,355 @@ async def confirm_relationships(request: ConfirmRelationshipsRequest):
     }
 
 
-@app.get("/dataset-quality/{dataset_id}")
-async def dataset_quality(dataset_id: str):
-    """
-    Fast quality scan using pandas only — no Gemini, responds in <200ms.
-    Returns missing value warnings, type mismatches, duplicate counts, and per-column stats.
-    """
-    if dataset_id not in DATASETS:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
+class DatasetCleanRequest(BaseModel):
+    """Apply selected data-quality fixes to an in-memory dataset."""
+    fixes: List[str] = []  # "strip_strings", "placeholders", "coerce_numeric", "dedupe"
+    drop_duplicates: bool = False  # legacy / explicit; same as including "dedupe" in fixes
 
+
+# -----------------------
+# Dataset quality (scan + payload builder)
+# -----------------------
+
+_PLACEHOLDER_STRINGS = frozenset({
+    "-", "--", "n/a", "na", "#n/a", "null", "none",
+})
+
+
+def _placeholder_mask_on_series(s: "pd.Series") -> "pd.Series":
+    """Boolean mask: True where cell looks like a placeholder sentinel (object columns)."""
+    if s.dtype != object:
+        return pd.Series(False, index=s.index)
+    is_na = s.isna()
+    strv = s.astype(str).str.strip()
+    low = strv.str.lower()
+    empty_str = strv.eq("") | strv.eq("nan")
+    return ~is_na & (low.isin(_PLACEHOLDER_STRINGS) | empty_str)
+
+
+def _replace_placeholders_in_dataframe(df: "pd.DataFrame") -> "pd.DataFrame":
+    out = df.copy()
+    for c in out.columns:
+        if out[c].dtype == object:
+            mask = _placeholder_mask_on_series(out[c])
+            col = out[c].copy()
+            col.loc[mask] = np.nan
+            out[c] = col
+    return out
+
+
+def _coerce_numeric_columns(df: "pd.DataFrame") -> tuple["pd.DataFrame", List[str]]:
+    """Coerce object columns that are mostly numeric to numeric dtypes. Returns (df, list of coerced column names)."""
+    out = df.copy()
+    coerced: List[str] = []
+    for col in list(out.columns):
+        if out[col].dtype != object:
+            continue
+        numeric_ratio = pd.to_numeric(out[col], errors="coerce").notna().mean()
+        if numeric_ratio <= 0.8:
+            continue
+        cv = pd.to_numeric(out[col], errors="coerce")
+        non_nan = cv.dropna()
+        if len(non_nan) == 0:
+            continue
+        if (np.abs(non_nan - np.round(non_nan)) < 1e-9).all():
+            out[col] = cv.round().astype("Int64")
+        else:
+            out[col] = cv.astype("float64")
+        coerced.append(col)
+    return out, coerced
+
+
+def _strip_whitespace_object_columns(df: "pd.DataFrame") -> "pd.DataFrame":
+    """Strip leading/trailing whitespace on object columns (in-place safe copy)."""
+    out = df.copy()
+    for c in out.columns:
+        if out[c].dtype != object:
+            continue
+        s = out[c]
+        mask = s.notna()
+        if not mask.any():
+            continue
+        strv = s.loc[mask].astype(str)
+        stripped = strv.str.strip()
+        out.loc[mask, c] = stripped
+    return out
+
+
+def _count_whitespace_padding_cells(s: "pd.Series") -> int:
+    """Count non-null object cells where string value differs from stripped (leading/trailing spaces)."""
+    if s.dtype != object:
+        return 0
+    mask = s.notna()
+    if not mask.any():
+        return 0
+    strv = s.loc[mask].astype(str)
+    return int((strv.str.strip() != strv).sum())
+
+
+def _capped_column_names(cols: List[str], cap: int = 8) -> tuple[List[str], int]:
+    """Return (first cap names, overflow count of names not shown)."""
+    if len(cols) <= cap:
+        return list(cols), 0
+    return list(cols[:cap]), len(cols) - cap
+
+
+def _build_dataset_quality_payload(dataset_id: str) -> Dict[str, Any]:
+    """
+    Full quality scan dict for GET /dataset-quality and POST /datasets/{id}/clean response.
+    Per-column issues live on column_stats[].issues; top-level issues kept for compatibility.
+    """
     df = DATASETS[dataset_id]
-    issues = []
+    issues: List[Dict[str, Any]] = []
+    type_mismatch_cols: List[str] = []
+    placeholder_cols: List[str] = []
+    strip_cols: List[str] = []
+    column_stats: List[Dict[str, Any]] = []
+    total_strip_cells = 0
 
     for col in df.columns:
-        missing_pct = df[col].isnull().mean() * 100
+        col_issues: List[Dict[str, Any]] = []
+        series = df[col]
+        missing_pct = float(series.isnull().mean() * 100)
         if missing_pct > 5:
+            msg = f"{round(missing_pct, 1)}% missing values"
             issues.append({
                 "column": col,
                 "type": "missing",
                 "pct": round(missing_pct, 1),
-                "message": f"{round(missing_pct, 1)}% missing values",
+                "message": msg,
             })
-        # Detect numeric stored as string
-        if df[col].dtype == object:
-            numeric_ratio = pd.to_numeric(df[col], errors="coerce").notna().mean()
+            col_issues.append({
+                "code": "missing_high",
+                "message": msg,
+                "count": None,
+            })
+
+        ph_count = 0
+        strip_count = 0
+        invalid_non_numeric = 0
+        numeric_ratio = 0.0
+
+        if series.dtype == object:
+            ph_mask = _placeholder_mask_on_series(series)
+            ph_count = int(ph_mask.sum())
+            if ph_count > 0:
+                placeholder_cols.append(col)
+                row_msg = f"{ph_count} placeholder value(s) (e.g. -, N/A); blocks numeric conversion"
+                issues.append({
+                    "column": col,
+                    "type": "placeholder",
+                    "message": row_msg,
+                })
+                col_issues.append({
+                    "code": "placeholders",
+                    "message": row_msg,
+                    "count": ph_count,
+                })
+
+            strip_count = _count_whitespace_padding_cells(series)
+            total_strip_cells += strip_count
+            if strip_count > 0:
+                strip_cols.append(col)
+                col_issues.append({
+                    "code": "inconsistent_whitespace",
+                    "message": f"{strip_count} cell(s) with leading/trailing spaces",
+                    "count": strip_count,
+                })
+
+            numeric_ratio = float(pd.to_numeric(series, errors="coerce").notna().mean())
             if numeric_ratio > 0.8:
+                cv = pd.to_numeric(series, errors="coerce")
+                invalid_non_numeric = int((series.notna() & cv.isna()).sum())
+                type_mismatch_cols.append(col)
                 issues.append({
                     "column": col,
                     "type": "type_mismatch",
                     "hint": "Likely numeric",
-                    "message": f"Column appears numeric but stored as text",
+                    "message": "Column appears numeric but stored as text",
+                })
+                nm = (
+                    f"Mostly numeric as text; {invalid_non_numeric} non-numeric text value(s) become empty after convert"
+                    if invalid_non_numeric > 0
+                    else "Mostly numeric as text; convert for measure use"
+                )
+                col_issues.append({
+                    "code": "numeric_as_text",
+                    "message": nm,
+                    "count": invalid_non_numeric if invalid_non_numeric > 0 else None,
                 })
 
-    # Duplicate detection on a sample to avoid O(n×m) on large files
+        column_stats.append({
+            "name": col,
+            "dtype": str(series.dtype),
+            "missing_pct": round(missing_pct, 1),
+            "unique_count": int(series.nunique()),
+            "sample_values": [str(v) for v in series.dropna().head(3).tolist()],
+            "issues": col_issues,
+        })
+
     sample = df.head(50_000)
     dup_count = int(sample.duplicated().sum())
 
+    placeholder_masks = [_placeholder_mask_on_series(df[c]) for c in df.columns if df[c].dtype == object]
+    if placeholder_masks:
+        combined_ph = np.logical_or.reduce([m.to_numpy(dtype=bool) for m in placeholder_masks])
+        affected_placeholder_rows = int(combined_ph.sum())
+    else:
+        affected_placeholder_rows = 0
+
+    n_rows = len(df)
+    n_sample = len(sample)
+
+    penalty = 0.0
+    penalty += min(25.0, len([i for i in issues if i.get("type") == "missing"]) * 5.0)
+    penalty += min(30.0, len(type_mismatch_cols) * 2.5)
+    if n_rows > 0:
+        penalty += min(15.0, (affected_placeholder_rows / n_rows) * 80.0)
+    if n_sample > 0:
+        penalty += min(15.0, (dup_count / n_sample) * 40.0)
+    quality_score = max(0.0, round(100.0 - penalty, 1))
+
+    fix_categories: List[Dict[str, Any]] = []
+    if affected_placeholder_rows > 0:
+        ph_names, ph_overflow = _capped_column_names(placeholder_cols)
+        desc = (
+            f"{affected_placeholder_rows} placeholder value(s) found (e.g. -, N/A). "
+            "These prevent numeric conversion."
+        )
+        if ph_names:
+            extra = f" Columns: {', '.join(ph_names)}." + (f" (+{ph_overflow} more)" if ph_overflow else "")
+            desc = desc + extra
+        fix_categories.append({
+            "id": "placeholders",
+            "label": "Placeholder values",
+            "badge": "danger",
+            "affected_rows": affected_placeholder_rows,
+            "affected_column_names": ph_names,
+            "affected_column_names_overflow": ph_overflow,
+            "description": desc,
+            "checkbox_label": "Replace '-' / 'N/A' with empty (NaN)",
+            "default_selected": True,
+        })
+    if len(type_mismatch_cols) > 0:
+        tm_names, tm_overflow = _capped_column_names(type_mismatch_cols)
+        desc = (
+            "Stored as text but contains numeric data. Converting makes columns "
+            "available as measures where appropriate."
+        )
+        if tm_names:
+            desc = desc + f" Columns: {', '.join(tm_names)}." + (f" (+{tm_overflow} more)" if tm_overflow else "")
+        fix_categories.append({
+            "id": "coerce_numeric",
+            "label": "Should be numeric",
+            "badge": "info",
+            "affected_columns": len(type_mismatch_cols),
+            "affected_column_names": tm_names,
+            "affected_column_names_overflow": tm_overflow,
+            "description": desc,
+            "checkbox_label": "Convert to number — makes this column available as a measure",
+            "default_selected": True,
+        })
+    if total_strip_cells > 0 and len(strip_cols) > 0:
+        st_names, st_overflow = _capped_column_names(strip_cols)
+        fix_categories.append({
+            "id": "strip_strings",
+            "label": "Whitespace",
+            "badge": "warning",
+            "affected_cells": total_strip_cells,
+            "affected_column_names": st_names,
+            "affected_column_names_overflow": st_overflow,
+            "description": (
+                f"{total_strip_cells} text cell(s) have leading or trailing spaces. "
+                "Stripping helps joins and numeric detection."
+            ),
+            "checkbox_label": "Strip leading/trailing spaces on text columns",
+            "default_selected": True,
+        })
+    if dup_count > 0:
+        fix_categories.append({
+            "id": "dedupe",
+            "label": "Duplicate rows",
+            "badge": "warning",
+            "duplicate_rows": dup_count,
+            "affected_column_names": [],
+            "affected_column_names_overflow": 0,
+            "description": f"{dup_count} duplicate row(s) detected (sample of up to 50k rows).",
+            "checkbox_label": "Remove duplicate rows",
+            "default_selected": False,
+        })
+
     return {
         "dataset_id": dataset_id,
-        "rows": len(df),
+        "rows": n_rows,
         "columns": len(df.columns),
         "duplicate_rows": dup_count,
+        "quality_score": quality_score,
+        "fix_categories": fix_categories,
         "issues": issues,
-        "column_stats": [
-            {
-                "name": c,
-                "dtype": str(df[c].dtype),
-                "missing_pct": round(df[c].isnull().mean() * 100, 1),
-                "unique_count": int(df[c].nunique()),
-                "sample_values": [
-                    str(v) for v in df[c].dropna().head(3).tolist()
-                ],
-            }
-            for c in df.columns
-        ],
+        "column_stats": column_stats,
+    }
+
+
+@app.get("/dataset-quality/{dataset_id}")
+async def dataset_quality(dataset_id: str):
+    """
+    Fast quality scan using pandas only — no Gemini, responds in <200ms.
+    Returns missing value warnings, type mismatches, duplicate counts, per-column stats,
+    quality_score, and fix_categories for the reference UI.
+    """
+    if dataset_id not in DATASETS:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
+    return _build_dataset_quality_payload(dataset_id)
+
+
+@app.post("/datasets/{dataset_id}/clean")
+async def clean_dataset(dataset_id: str, req: DatasetCleanRequest):
+    """
+    Apply selected in-memory fixes (placeholders, numeric coercion, optional dedupe).
+    Updates DATASETS and refreshes categorization metadata keys used by the app.
+    """
+    if dataset_id not in DATASETS:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
+
+    df = DATASETS[dataset_id].copy()
+    applied: Dict[str, Any] = {"fixes": list(req.fixes or []), "coerced_columns": []}
+
+    if "strip_strings" in (req.fixes or []):
+        df = _strip_whitespace_object_columns(df)
+        applied["strip_strings"] = True
+
+    if "placeholders" in (req.fixes or []):
+        df = _replace_placeholders_in_dataframe(df)
+        applied["placeholders"] = True
+
+    if "coerce_numeric" in (req.fixes or []):
+        df, coerced = _coerce_numeric_columns(df)
+        applied["coerce_numeric"] = True
+        applied["coerced_columns"] = coerced
+
+    dropped = 0
+    if req.drop_duplicates or ("dedupe" in (req.fixes or [])):
+        before = len(df)
+        df = df.drop_duplicates()
+        dropped = before - len(df)
+        applied["duplicates_dropped"] = dropped
+
+    DATASETS[dataset_id] = df
+    cat = _categorize_columns(df)
+    meta = DATASET_METADATA.setdefault(dataset_id, {})
+    meta["dimensions"] = cat["dimensions"]
+    meta["measures"] = cat["measures"]
+
+    quality = _build_dataset_quality_payload(dataset_id)
+    return {
+        "success": True,
+        "dataset_id": dataset_id,
+        "rows": len(df),
+        "dimensions": cat["dimensions"],
+        "measures": cat["measures"],
+        "quality": quality,
+        "applied": applied,
     }
 
 
@@ -2541,7 +3008,7 @@ async def join_preview(request: JoinPreviewRequest):
     }
 
 
-def _analyze_dataset_with_ai(df: pd.DataFrame, dataset_name: str, api_key: Optional[str] = None, model: str = "gemini-2.5-flash") -> Dict[str, Any]:
+def _analyze_dataset_with_ai(df: pd.DataFrame, dataset_name: str, api_key: Optional[str] = None, model: str = "gemini-2.5-flash", gemma_model: Optional[str] = None) -> Dict[str, Any]:
     """
     AI-Powered Dataset Analysis
     Performs comprehensive dataset analysis combining statistical profiling with AI-generated semantic insights.
@@ -2617,7 +3084,7 @@ def _analyze_dataset_with_ai(df: pd.DataFrame, dataset_name: str, api_key: Optio
         # Step 3: Generate AI insights using Gemini
         if api_key:
             from gemini_llm import GeminiDataFormulator
-            ai_formulator = GeminiDataFormulator(api_key=api_key, model=model)
+            ai_formulator = GeminiDataFormulator(api_key=api_key, model=model, gemma_model=gemma_model)
             
             # Create comprehensive prompt for semantic dataset analysis
             prompt = f"""You are an expert data analyst. Analyze this dataset and provide meaningful, context-aware insights about what the data represents in the real world.
@@ -3035,13 +3502,21 @@ async def create_chart(spec: ChartCreate):
         raise HTTPException(status_code=404, detail="Dataset not found")
     
     # Debug logging
-    print(f"📊 /charts endpoint received: dimensions={spec.dimensions}, measures={spec.measures}, agg={spec.agg}, table_provided={spec.table is not None}, filters={spec.filters}, sort_order={spec.sort_order}")
+    print(
+        f"📊 /charts endpoint received: dimensions={spec.dimensions}, measures={spec.measures}, "
+        f"agg={spec.agg}, table_provided={spec.table is not None}, filters={spec.filters}, "
+        f"sort_order={spec.sort_order}, top_k={spec.top_k}"
+    )
     if spec.table is not None:
         print(f"   Table has {len(spec.table)} rows")
     
     # Use pre-computed table if provided (for synthetic dimensions like 'bin')
+    measures_for_title: List[str] = list(spec.measures)
     if spec.table is not None:
         table_records = spec.table
+        table_clean = pd.DataFrame(spec.table)
+        if not measures_for_title and spec.agg == "count":
+            measures_for_title = ["count"]
     else:
         # Aggregate from dataset
         df = DATASETS[spec.dataset_id]
@@ -3054,6 +3529,10 @@ async def create_chart(spec: ChartCreate):
             print(f"   Filtered from {original_rows} to {len(df)} rows")
         
         table = _agg(df, spec.dimensions, spec.measures, spec.agg, spec.sort_order or "dataset")
+        table = _apply_top_k_runtime(table, spec.top_k, spec.measures)
+        measures_for_title = list(spec.measures)
+        if not measures_for_title and spec.agg == "count":
+            measures_for_title = ["count"]
         
         # Clean NaN/Inf values before JSON serialization
         table_clean = _clean_dataframe_for_json(table)
@@ -3062,15 +3541,11 @@ async def create_chart(spec: ChartCreate):
     chart_id = str(uuid.uuid4())
     
     # Generate descriptive title if none provided
-    auto_title = _generate_chart_title(spec.dimensions, spec.measures, spec.agg)
+    auto_title = _generate_chart_title(spec.dimensions, measures_for_title, spec.agg)
     
     # Calculate statistical metadata for visual enhancements
-    measures_out = spec.measures if spec.measures else (["count"] if spec.agg == "count" else [])
-    if spec.table is not None:
-        # Convert records back to DataFrame for statistics calculation
-        table_df = pd.DataFrame(spec.table)
-    else:
-        table_df = table_clean
+    measures_out = measures_for_title if measures_for_title else (["count"] if spec.agg == "count" else [])
+    table_df = table_clean
     
     chart_statistics = _calculate_chart_statistics(table_df, measures_out)
     print(f"📈 Calculated statistics for {len(chart_statistics)} measures")
@@ -3088,6 +3563,7 @@ async def create_chart(spec: ChartCreate):
         "filters": spec.filters or {},  # Store filters for persistence and reapplication
         "sort_order": spec.sort_order or "dataset",  # Store sort order for persistence
         "is_derived": spec.is_derived,  # True for query-engine charts with pre-joined data
+        "final_measures": measures_out,
     }
     return CHARTS[chart_id]
 
@@ -3593,7 +4069,7 @@ OR
         if not req.api_key:
             raise HTTPException(status_code=400, detail="API key required for AI-assisted merge")
         
-        ai_formulator = GeminiDataFormulator(api_key=req.api_key, model=req.model)
+        ai_formulator = GeminiDataFormulator(api_key=req.api_key, model=req.model, gemma_model=req.gemma_model)
         response_text, token_usage = ai_formulator.run_gemini_with_usage(prompt, operation="AI-Assisted Fusion")
         
         print(f"🤖 Raw AI Response: {response_text[:200]}...")
@@ -3846,7 +4322,7 @@ async def test_config(request: ConfigTestRequest):
         print(f"   Model: {request.model}")
         
         # Create AI formulator with user's credentials
-        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
         
         # Test the configuration
         result = ai_formulator.test_configuration()
@@ -3976,7 +4452,7 @@ async def ai_explore_data(request: AIExploreRequest):
         print(f"   API Key: {'*' * (len(request.api_key or '')-8) + (request.api_key or '')[-8:] if (request.api_key or '') and len(request.api_key) > 8 else '***'}")
         
         # Create AI formulator with user's credentials
-        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
         
         # Retrieve dataset metadata for enhanced context (avoid circular import)
         dataset_metadata = None
@@ -4069,7 +4545,7 @@ async def ai_calculate_metric(request: MetricCalculationRequest):
         print(f"   API Key: {'*' * (len(request.api_key or '')-8) + (request.api_key or '')[-8:] if (request.api_key or '') and len(request.api_key) > 8 else '***'}")
         
         # Create AI formulator with user's credentials
-        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
         
         # Use AI to calculate the metric
         result = ai_formulator.calculate_metric(request.user_query, request.dataset_id, df)
@@ -4093,7 +4569,7 @@ async def ai_calculate_metric(request: MetricCalculationRequest):
         raise HTTPException(status_code=500, detail=f"Failed to calculate metric: {error_message}")
 
 
-def _analyze_dataset_with_ai(df: pd.DataFrame, dataset_name: str, api_key: Optional[str] = None, model: str = "gemini-2.5-flash") -> Dict[str, Any]:
+def _analyze_dataset_with_ai(df: pd.DataFrame, dataset_name: str, api_key: Optional[str] = None, model: str = "gemini-2.5-flash", gemma_model: Optional[str] = None) -> Dict[str, Any]:
     """
     AI-Powered Dataset Analysis
     Performs comprehensive dataset analysis combining statistical profiling with AI-generated semantic insights.
@@ -4169,7 +4645,7 @@ def _analyze_dataset_with_ai(df: pd.DataFrame, dataset_name: str, api_key: Optio
         # Step 3: Generate AI insights using Gemini
         if api_key:
             from gemini_llm import GeminiDataFormulator
-            ai_formulator = GeminiDataFormulator(api_key=api_key, model=model)
+            ai_formulator = GeminiDataFormulator(api_key=api_key, model=model, gemma_model=gemma_model)
             
             # Create comprehensive prompt for semantic dataset analysis
             prompt = f"""You are an expert data analyst. Analyze this dataset and provide meaningful, context-aware insights about what the data represents in the real world.
@@ -4395,7 +4871,8 @@ async def analyze_dataset(request: DatasetAnalysisRequest):
             df=df,
             dataset_name=dataset_name,
             api_key=request.api_key,
-            model=request.model
+            model=request.model,
+            gemma_model=request.gemma_model
         )
         
         # Preserve upload-time fields (filename, timestamp, file_type) that
@@ -4475,6 +4952,14 @@ async def save_dataset_metadata(request: DatasetMetadataSaveRequest):
             if col_name in request.column_descriptions:
                 col_info["description"] = request.column_descriptions[col_name]
         
+        # Persist user-corrected column type classifications if provided
+        if request.dimensions is not None:
+            metadata["dimensions"] = request.dimensions
+            metadata["column_types_user_edited"] = True
+        if request.measures is not None:
+            metadata["measures"] = request.measures
+            metadata["column_types_user_edited"] = True
+
         # Add save timestamp and mark as user-edited
         metadata["last_updated"] = pd.Timestamp.now().isoformat()
         metadata["user_edited"] = True
@@ -4495,6 +4980,23 @@ async def save_dataset_metadata(request: DatasetMetadataSaveRequest):
     except Exception as e:
         print(f"❌ Failed to save metadata for {request.dataset_id}: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to save metadata: {str(e)}")
+
+
+@app.patch("/datasets/{dataset_id}/column-types")
+async def update_column_types(dataset_id: str, req: ColumnTypesUpdate):
+    """
+    Update the dimension/measure classification for a dataset in-session.
+    Called when the user edits the column type dropdown during the Analyse step.
+    """
+    if dataset_id not in DATASET_METADATA and dataset_id not in DATASETS:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    meta = DATASET_METADATA.get(dataset_id, {})
+    meta["dimensions"] = req.dimensions
+    meta["measures"] = req.measures
+    meta["column_types_user_edited"] = True
+    DATASET_METADATA[dataset_id] = meta
+    print(f"✅ Column types updated for {dataset_id}: {len(req.dimensions)} dims, {len(req.measures)} measures")
+    return {"success": True, "dimensions": req.dimensions, "measures": req.measures}
 
 
 @app.get("/dataset/{dataset_id}/metadata")
@@ -4605,7 +5107,7 @@ async def suggest_charts(request: ChartSuggestionRequest):
         
         # Create AI prompt for chart suggestions
         from gemini_llm import GeminiDataFormulator
-        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+        ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
         
         prompt = f"""You are a data analyst. Given the user's goal and dataset schema, recommend the most relevant variable combinations for visualization.
 
@@ -4784,6 +5286,7 @@ class ChartInsightRequest(BaseModel):
     chart_id: str
     api_key: str
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
     user_context: Optional[str] = None  # User's original goal/query for context-aware insights
 
 @app.post("/chart-insights")
@@ -4877,7 +5380,7 @@ async def generate_chart_insights(request: ChartInsightRequest):
                     enhanced_context += f"- {col}: {col_desc.strip()}\n"
     
     # Generate insight using Gemini with enhanced context
-    formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+    formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
     
     context_type = 'with enhanced business context' if enhanced_context.strip() else 'with basic statistical analysis'
     print(f"🤖 Generating chart insights {context_type}...")
@@ -4998,187 +5501,243 @@ Provide ONLY the bullet points, no headers or additional text."""
 @app.post("/chart-transform")
 async def transform_chart(request: ChartTransformRequest):
     """
-    Chart Transformation Endpoint
-    Transforms a chart's data using natural language instructions.
-    Creates a new derived chart with transformation lineage.
-    
+    Chart Transformation Endpoint (v2 — pandas-code-first)
+    Transforms a chart by writing pandas code that operates on the raw source
+    dataset rather than the already-aggregated chart table.  This gives the LLM
+    full access to every column, any re-aggregation, cross-table columns, and
+    arbitrary pandas operations — identical to the /smart-chart approach.
+
     Args:
         request: ChartTransformRequest with chart_id, user_prompt, api_key, model
-    
+
     Returns:
-        New chart with transformed data and lineage metadata
-    
+        New chart with transformed data and lineage metadata (same shape as /smart-chart)
+
     Process:
-        1. Validate chart exists
-        2. Get chart table and metadata
-        3. Call LLM to generate transformation plan
-        4. Execute transformations deterministically
-        5. Apply/inherit sort_order
-        6. Create new derived chart
-        7. Return with lineage info
+        1. Validate chart and API key
+        2. Resolve raw source dataset via source_dataset_id (or fall back to dataset_id)
+        3. Pre-join datasets if accepted relationships exist
+        4. Build schema context (same as /smart-chart)
+        5. Call LLM once → generate_transform_code() writes pandas code
+        6. Execute pandas code natively via _execute_pandas_code()
+        7. Register result as ephemeral dataset
+        8. Create new derived chart with lineage (parent_chart_id, pandas_code)
     """
     try:
-        print(f"✨ Chart transformation request received")
+        print(f"✨ Chart transformation request received (v2 pandas-code-first)")
         print(f"   Chart ID: {request.chart_id}")
         print(f"   Prompt: {request.user_prompt}")
-        
-        # Validate chart exists
+
+        # ── 1. Validate ───────────────────────────────────────────────────────
         if request.chart_id not in CHARTS:
             raise HTTPException(status_code=404, detail="Chart not found")
-        
-        # Validate API key
         if not request.api_key:
             raise HTTPException(status_code=400, detail="API key is required")
-        
-        # Get original chart
+
         parent_chart = CHARTS[request.chart_id]
-        dataset_id = parent_chart['dataset_id']
-        
-        # Validate dataset exists
-        if dataset_id not in DATASETS:
-            raise HTTPException(status_code=404, detail="Dataset not found")
-        
-        # Get chart data
-        chart_table = parent_chart['table']
-        dimensions = parent_chart['dimensions']
-        measures = parent_chart['measures']
-        parent_sort_order = parent_chart.get('sort_order', 'dataset')
-        parent_agg = parent_chart.get('agg', 'sum')
-        
-        print(f"📊 Parent chart:")
-        print(f"   Dimensions: {dimensions}")
-        print(f"   Measures: {measures}")
-        print(f"   Rows: {len(chart_table)}")
-        print(f"   Sort Order: {parent_sort_order}")
-        
-        # Call LLM to generate transformation plan
-        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
-        
-        transformation_plan = formulator.generate_transformation_plan(
-            user_prompt=request.user_prompt,
-            chart_table=chart_table,
-            dimensions=dimensions,
-            measures=measures,
-            chart_spec={
-                'sort_order': parent_sort_order,
-                'agg': parent_agg
-            }
+        dimensions   = parent_chart.get("dimensions", [])
+        measures     = parent_chart.get("measures", [])
+        parent_agg   = parent_chart.get("agg", "sum")
+
+        print(f"📊 Parent chart: dims={dimensions}, measures={measures}, rows={len(parent_chart.get('table', []))}")
+
+        # ── 2. Resolve raw source dataset ────────────────────────────────────
+        # Smart charts store source_dataset_id pointing to the original CSV.
+        # Regular /charts charts use dataset_id directly.
+        raw_ds_id = parent_chart.get("source_dataset_id") or parent_chart.get("dataset_id")
+
+        if not raw_ds_id or raw_ds_id not in DATASETS:
+            # Last-resort: ephemeral dataset_id may itself be gone — surface a clear error
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "Source dataset not available for this chart. "
+                    "The chart may have been created from a temporary dataset that is no longer loaded. "
+                    "Please re-create the chart from the original data first."
+                )
+            )
+
+        # ── 3. Pre-join if accepted relationships exist ───────────────────────
+        # W4+W5: Use one-sided match so cross-dataset joins actually work.
+        # Old code required BOTH dataset_a_id AND dataset_b_id to be in [raw_ds_id]
+        # (a single-element list), making it mathematically impossible to ever find a match.
+        all_rels = [
+            r for r in DATASET_RELATIONSHIPS
+            if (r.get("dataset_a_id") == raw_ds_id or r.get("dataset_b_id") == raw_ds_id)
+            and r.get("status") == "accepted"
+        ]
+        # Expand scope_ids to include all related tables so build_schema_context sees them
+        scope_ids = [raw_ds_id] + [
+            r["dataset_b_id"] if r["dataset_a_id"] == raw_ds_id else r["dataset_a_id"]
+            for r in all_rels
+        ]
+
+        if all_rels:
+            merged_df, _ = build_merged_dataset(raw_ds_id, all_rels, DATASETS)
+            working_df = merged_df if merged_df is not None else DATASETS[raw_ds_id]
+        else:
+            working_df = DATASETS[raw_ds_id]
+
+        merged_columns = list(working_df.columns)
+        print(f"📊 Working DataFrame: {working_df.shape}, columns: {merged_columns[:10]}{'...' if len(merged_columns) > 10 else ''}")
+
+        # ── 4. Build schema context (W5: scope_ids now includes related tables) ──
+        schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
+
+        # ── 5. Parent chart context for LLM ──────────────────────────────────
+        parent_ctx = {
+            "title":      parent_chart.get("title", "untitled chart"),
+            "dimensions": dimensions,
+            "measures":   measures,
+            "chart_type": parent_chart.get("chart_type_hint") or parent_chart.get("chart_type", "bar"),
+        }
+
+        # ── 6. Single LLM call — generate pandas code ────────────────────────
+        formulator = GeminiDataFormulator(
+            api_key=request.api_key,
+            model=request.model,
+            gemma_model=request.gemma_model,
         )
-        
-        transformations = transformation_plan.get('transformations', [])
-        reasoning = transformation_plan.get('reasoning', '')
-        token_usage = transformation_plan.get('token_usage', {})
-        
-        print(f"🔄 Transformation plan generated:")
-        print(f"   Operations: {len(transformations)}")
-        print(f"   Reasoning: {reasoning}")
-        
-        if not transformations:
-            raise HTTPException(status_code=400, detail="No transformations generated from prompt")
-        
-        # Convert chart table to DataFrame
-        df = pd.DataFrame(chart_table)
-        
-        # Determine dimension and measure columns for transformations
-        dimension_col = dimensions[0] if dimensions else None
-        measure_col = measures[0] if measures else None
-        
-        # Execute transformations
-        try:
-            transformed_df = _apply_transformations(
-                df,
-                transformations,
-                dimension_col,
-                measure_col
+        result = formulator.generate_transform_code(
+            transform_request=request.user_prompt,
+            parent_chart_context=parent_ctx,
+            schema_context=schema,
+            all_datasets=DATASETS,
+            dataset_metadata=DATASET_METADATA,
+            merged_columns=merged_columns,
+        )
+
+        if not result:
+            raise HTTPException(
+                status_code=500,
+                detail="Transform code generation failed. Try rephrasing your request."
             )
-        except Exception as e:
-            print(f"❌ Transformation execution failed: {str(e)}")
-            raise HTTPException(status_code=400, detail=f"Transformation failed: {str(e)}")
-        
-        # Determine final sort_order
-        new_sort_order = transformation_plan.get('sort_order', parent_sort_order)
-        
-        # Check if transformation invalidates sort_order
-        # (e.g., measure removed but was sorting by measure)
-        if new_sort_order in ['measure_desc', 'measure_asc']:
-            if not measure_col or measure_col not in transformed_df.columns:
-                print(f"⚠️ Sort order {new_sort_order} invalid after transformation, falling back to dataset")
-                new_sort_order = 'dataset'
-        
-        # Apply sort order if needed
-        if new_sort_order != 'dataset' and dimension_col:
-            transformed_df = _apply_sort_order(
-                transformed_df,
-                dimension_col,
-                new_sort_order,
-                measure_col
+
+        pandas_code = result["pandas_code"]
+        new_dims     = result["dimensions"]
+        new_measures = result["measures"]
+        chart_type   = result["chart_type"]
+        new_title    = result["title"]
+        token_usage  = result.get("token_usage", {})
+
+        # ── 7. Execute pandas code natively (with one self-healing retry) ────
+        exec_result = formulator._execute_pandas_code(pandas_code, working_df, request.user_prompt)
+
+        if not exec_result.get("success") or exec_result.get("result_type") != "table":
+            exec_error = exec_result.get("answer", "Code execution returned no tabular result.")
+            print(f"⚠️ First execution failed, attempting self-heal: {exec_error}")
+            fixed_code = formulator.fix_pandas_code(
+                pandas_code, exec_error, request.user_prompt,
+                working_df.columns.tolist(),
+                parent_dims=dimensions,  # W3: keep dimension lock during self-heal
             )
-        
-        # Check if dimensions/measures changed due to transformations
-        final_dimensions = [d for d in dimensions if d in transformed_df.columns]
-        final_measures = [m for m in measures if m in transformed_df.columns]
-        
-        # Add any new calculated columns as measures
-        new_columns = [col for col in transformed_df.columns if col not in dimensions and col not in measures]
-        if new_columns:
-            print(f"✨ New columns detected: {new_columns}")
-            final_measures.extend(new_columns)
-        
-        print(f"📋 Transformed data:")
-        print(f"   Rows: {len(df)} → {len(transformed_df)}")
-        print(f"   Dimensions: {final_dimensions}")
-        print(f"   Measures: {final_measures}")
-        print(f"   Sort Order: {new_sort_order}")
-        
-        # Clean and convert to records
-        transformed_df_clean = _clean_dataframe_for_json(transformed_df)
-        transformed_table = transformed_df_clean.to_dict(orient="records")
-        
-        # Generate new chart title
-        parent_title = parent_chart['title']
-        new_title = f"{parent_title} (transformed)"
-        
-        # Create new chart ID
-        new_chart_id = str(uuid.uuid4())
-        
-        # Store new chart with lineage metadata
-        CHARTS[new_chart_id] = {
-            "chart_id": new_chart_id,
-            "dataset_id": dataset_id,
-            "dimensions": final_dimensions,
-            "measures": final_measures,
-            "agg": parent_agg,
-            "title": new_title,
-            "table": transformed_table,
-            "sort_order": new_sort_order,
-            "filters": {},
-            # Lineage metadata
-            "parent_chart_id": request.chart_id,
-            "transformation_steps": transformations,
-            "user_prompt": request.user_prompt,
-            "is_derived": True
-        }
-        
-        print(f"✅ Derived chart created: {new_chart_id}")
-        print(f"   Parent: {request.chart_id}")
-        print(f"   Title: {new_title}")
-        
-        # Return new chart data
-        return {
+            if fixed_code:
+                exec_result = formulator._execute_pandas_code(fixed_code, working_df, request.user_prompt)
+                if exec_result.get("success") and exec_result.get("result_type") == "table":
+                    pandas_code = fixed_code  # store the working code in lineage
+                    print("✅ Self-heal succeeded on retry")
+                else:
+                    error_hint = exec_result.get("answer", exec_error)
+                    raise HTTPException(status_code=422, detail=f"Transform execution failed: {error_hint}")
+            else:
+                raise HTTPException(status_code=422, detail=f"Transform execution failed: {exec_error}")
+
+        result_data = exec_result.get("result_data", [])
+        if not result_data:
+            raise HTTPException(status_code=422, detail="Transform produced an empty result set.")
+
+        result_cols = exec_result.get("result_columns") or list(result_data[0].keys())
+
+        # ── 8. Register as ephemeral dataset ─────────────────────────────────
+        ds_id      = str(uuid.uuid4())
+        result_df  = pd.DataFrame(result_data, columns=result_cols)
+        result_df  = _clean_dataframe_for_json(result_df)
+        result_data = result_df.to_dict(orient='records')
+        DATASETS[ds_id] = result_df
+        DATASET_METADATA[ds_id] = {
+            "filename":        f"transform_{ds_id[:8]}",
+            "dataset_name":    new_title[:60],
+            "dataset_summary": new_title,
+            "columns": [
+                {"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""}
+                for c in result_df.columns
+            ],
+            "is_ephemeral": True,
             "success": True,
-            "chart_id": new_chart_id,
-            "table": transformed_table,
-            "dimensions": final_dimensions,
-            "measures": final_measures,
-            "title": new_title,
-            "agg": parent_agg,
-            "sort_order": new_sort_order,
-            "parent_chart_id": request.chart_id,
-            "transformation_steps": transformations,
-            "reasoning": reasoning,
-            "token_usage": token_usage
         }
-        
+
+        # Resolve actual dim/measure names against result columns
+        actual_dims = [c for c in new_dims if c in result_df.columns] or (
+            [result_df.columns[0]] if len(result_df.columns) > 0 else new_dims
+        )
+        # W6: Prefer numeric columns in fallback — avoids assigning a string column as measure
+        _numeric_cols = [c for c in result_df.columns if pd.api.types.is_numeric_dtype(result_df[c])]
+        actual_meas = (
+            [c for c in new_measures if c in result_df.columns]
+            or _numeric_cols[:2]
+            or ([result_df.columns[1]] if len(result_df.columns) > 1 else new_measures)
+        )
+
+        # W2: Hard guard — parent dimension must survive (Option B enforcement)
+        missing_dims = [d for d in dimensions if d not in result_df.columns]
+        if missing_dims:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Transform dropped the parent dimension column(s) {missing_dims}. "
+                    "The X-axis grouping must be preserved. "
+                    "Rephrase your request to keep the original grouping, or create a new chart instead."
+                )
+            )
+
+        # ── 9. Create new chart with lineage ─────────────────────────────────
+        row_limited  = result_data[:500]
+        table_df     = pd.DataFrame(row_limited, columns=result_cols)
+        chart_stats  = _calculate_chart_statistics(table_df, actual_meas)
+        new_chart_id = str(uuid.uuid4())
+
+        CHARTS[new_chart_id] = {
+            "chart_id":          new_chart_id,
+            "dataset_id":        ds_id,
+            "source_dataset_id": raw_ds_id,
+            "dimensions":        actual_dims,
+            "measures":          actual_meas,
+            "agg":               parent_agg,
+            "title":             new_title,
+            "table":             row_limited,
+            "statistics":        chart_stats,
+            "sort_order":        "dataset",
+            "filters":           {},
+            "is_derived":        True,
+            "smart_chart":       True,
+            "chart_type_hint":   chart_type,
+            "pandas_code":       pandas_code,
+            "token_usage":       token_usage,
+            # Lineage
+            "parent_chart_id":        request.chart_id,
+            "user_prompt":            request.user_prompt,
+            "transformation_steps":   [{"type": "pandas_code", "code": pandas_code}],
+        }
+
+        print(f"✅ Transform chart created: {new_chart_id}, dims={actual_dims}, measures={actual_meas}, rows={len(row_limited)}")
+
+        return {
+            "success":            True,
+            "chart_id":           new_chart_id,
+            "table":              row_limited,
+            "dimensions":         actual_dims,
+            "measures":           actual_meas,
+            "title":              new_title,
+            "agg":                parent_agg,
+            "sort_order":         "dataset",
+            "statistics":         chart_stats,
+            "is_derived":         True,
+            "parent_chart_id":    request.chart_id,
+            "transformation_steps": [{"type": "pandas_code", "code": pandas_code}],
+            "pandas_code":        pandas_code,
+            "token_usage":        token_usage,
+        }
+
     except HTTPException:
         raise
     except Exception as e:
@@ -5253,7 +5812,7 @@ async def agent_query(request: AgentQueryRequest):
             dataset_metadata = None
         
         # Initialize Gemini formulator
-        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
         
         # =====================================================================
         # OPTIMIZATION: Skip planning LLM call in Ask mode
@@ -5338,6 +5897,7 @@ async def agent_query(request: AgentQueryRequest):
             conversation_history=history,
             confirmed_relationships=request.confirmed_relationships,
             all_datasets=DATASETS,
+            schema_id=request.schema_id,
         )
         
         print(f"✅ Agent generated {len(result.get('actions', []))} actions")
@@ -5457,6 +6017,179 @@ def _compute_measure_stats(scope_ids: List[str]) -> Dict[str, Any]:
     return stats
 
 
+def _derive_insight_from_results(
+    rendered_steps: list,
+    flow_type: str,
+    user_query: str = "",
+    formulator=None,
+) -> str:
+    """
+    After chart steps have executed, extract key statistics from their result
+    DataFrames and return a factual 2-3 sentence insight string.
+
+    For 'pareto' flow, the function first extracts concrete statistics
+    deterministically (pass 1), then attempts a small LLM call (pass 2) to
+    produce a polished, context-aware narrative. The hardcoded template is
+    used as a silent fallback if the model call fails.
+
+    Used for 'trend' and 'pareto' flows only — these flows have a final
+    insight_note whose LLM-planned content was written before any data ran and
+    may contradict the actual computed results. Correlation flow keeps LLM text
+    because causal reasoning is inherently interpretive.
+    """
+    summaries: list = []
+
+    if flow_type == "pareto":
+        # ── Pass 1: deterministic stats extraction ────────────────────────────
+        bar_facts: dict = {}
+        cum_facts: dict = {}
+
+        for step in rendered_steps:
+            if step.get("step_type") != "dimension_breakdown":
+                continue
+            ds_id = step.get("datasetId")
+            if not ds_id or ds_id not in DATASETS:
+                continue
+            df = DATASETS[ds_id]
+            if df is None or df.empty:
+                continue
+            dims = step.get("dimensions", [])
+            meas = step.get("measures", [])
+            x_col = dims[0] if dims else None
+            y_col = meas[0] if meas else None
+            if not x_col or not y_col:
+                continue
+            if x_col not in df.columns or y_col not in df.columns:
+                continue
+
+            try:
+                if y_col == "cumulative_pct":
+                    threshold = df[df["cumulative_pct"] >= 80]
+                    n = int(threshold.index[0]) + 1 if not threshold.empty else len(df)
+                    exact_pct = (
+                        float(threshold.iloc[0]["cumulative_pct"])
+                        if not threshold.empty
+                        else float(df["cumulative_pct"].iloc[-1])
+                    )
+                    cum_facts = {"n": n, "exact_pct": exact_pct, "total": len(df), "x_col": x_col}
+                else:
+                    total_val = float(df[y_col].sum())
+                    top_row   = df.iloc[0]
+                    top_pct   = (float(top_row[y_col]) / total_val * 100) if total_val else 0
+                    bar_facts = {
+                        "name":  str(top_row[x_col]),
+                        "value": float(top_row[y_col]),
+                        "pct":   top_pct,
+                        "x_col": x_col,
+                        "y_col": y_col,
+                    }
+            except Exception as e:
+                print(f"⚠️ _derive_insight_from_results (pareto): skipped step '{step.get('title')}': {e}")
+
+        if not bar_facts and not cum_facts:
+            return ""
+
+        # ── Pass 2: LLM narrative (with hardcoded template as fallback) ───────
+        if formulator and bar_facts and cum_facts:
+            try:
+                label   = bar_facts["x_col"]
+                outside = cum_facts["total"] - cum_facts["n"]
+                stats_summary = (
+                    f"Top {label}: {bar_facts['name']} at {bar_facts['value']:,.0f} "
+                    f"({bar_facts['pct']:.1f}% of total {bar_facts['y_col']}). "
+                    f"Top {cum_facts['n']} of {cum_facts['total']} {label}s = "
+                    f"{cum_facts['exact_pct']:.1f}% of {bar_facts['y_col']}. "
+                    f"Remaining {outside} {label}s = "
+                    f"{100 - cum_facts['exact_pct']:.1f}%."
+                )
+                insight_prompt = (
+                    f'The user asked: "{user_query}"\n\n'
+                    f"Pareto analysis results (computed from actual data):\n"
+                    f"{stats_summary}\n\n"
+                    f"Write exactly 2 sentences as a business insight. "
+                    f"Reference the actual numbers. "
+                    f"Note whether this shows a strong or weak Pareto concentration "
+                    f"(strong = ~20% of items driving 80%; weak = more items needed). "
+                    f"Be specific and actionable. Do not add any preamble."
+                )
+                insight_text, _ = formulator.run_gemini_with_usage(
+                    insight_prompt, operation="Pareto Insight"
+                )
+                if insight_text and insight_text.strip():
+                    print("✅ _derive_insight_from_results: LLM Pareto narrative generated")
+                    return insight_text.strip()
+            except Exception as e:
+                print(f"⚠️ _derive_insight_from_results: LLM Pareto narrative failed, using template: {e}")
+
+        # Fallback: hardcoded template
+        if bar_facts and cum_facts:
+            label   = bar_facts["x_col"]
+            outside = cum_facts["total"] - cum_facts["n"]
+            summaries.append(
+                f"{bar_facts['name']} is the top {label} at "
+                f"{bar_facts['value']:,.0f} ({bar_facts['pct']:.1f}% of total). "
+                f"The top {cum_facts['n']} {label}s account for "
+                f"{cum_facts['exact_pct']:.1f}% of {bar_facts['y_col']} — "
+                f"the remaining {outside} {label}s contribute only "
+                f"{100 - cum_facts['exact_pct']:.1f}%."
+            )
+        elif bar_facts:
+            summaries.append(
+                f"{bar_facts['name']} is the top {bar_facts['x_col']} at "
+                f"{bar_facts['value']:,.0f} ({bar_facts['pct']:.1f}% of total)."
+            )
+        elif cum_facts:
+            summaries.append(
+                f"The top {cum_facts['n']} {cum_facts['x_col']}s account for "
+                f"{cum_facts['exact_pct']:.1f}% of the total metric."
+            )
+
+        return " ".join(summaries)
+
+    # ── Trend flow (and any other non-pareto flow) ─────────────────────────────
+    for step in rendered_steps:
+        if step.get("step_type") not in ("time_comparison", "dimension_breakdown"):
+            continue
+        ds_id = step.get("datasetId")
+        if not ds_id or ds_id not in DATASETS:
+            continue
+        df = DATASETS[ds_id]
+        dims = step.get("dimensions", [])
+        meas = step.get("measures", [])
+        x_col = dims[0] if dims else None
+        y_col = meas[0] if meas else None
+        if df is None or df.empty or not x_col or not y_col:
+            continue
+        if x_col not in df.columns or y_col not in df.columns:
+            continue
+
+        try:
+            if step.get("step_type") == "time_comparison" and len(df) >= 2:
+                first_val = float(df[y_col].iloc[0])
+                last_val  = float(df[y_col].iloc[-1])
+                pct = ((last_val - first_val) / first_val * 100) if first_val else 0
+                direction = "upward" if pct > 0 else "downward"
+                summaries.append(
+                    f"The metric shows an {direction} trend ({pct:+.1f}% from "
+                    f"{df[x_col].iloc[0]} to {df[x_col].iloc[-1]})."
+                )
+            elif step.get("step_type") == "dimension_breakdown":
+                max_idx = df[y_col].idxmax()
+                min_idx = df[y_col].idxmin()
+                max_row = df.loc[max_idx]
+                min_row = df.loc[min_idx]
+                summaries.append(
+                    f"{x_col} with the highest {y_col} is {max_row[x_col]} "
+                    f"({float(max_row[y_col]):,.0f}); lowest is {min_row[x_col]} "
+                    f"({float(min_row[y_col]):,.0f})."
+                )
+        except Exception as e:
+            print(f"⚠️ _derive_insight_from_results: skipped step '{step.get('title')}': {e}")
+            continue
+
+    return " ".join(summaries)
+
+
 # =============================================================================
 # SSE Streaming Agent Endpoint
 # Real-time token streaming for the new AgentSidebarPanel
@@ -5502,11 +6235,14 @@ async def agent_stream(request: AgentQueryRequest):
             if not dataset_metadata.get('success'):
                 dataset_metadata = None
 
-            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
+
+            effective_mode = request.mode
+            effective_analysis_type = request.analysis_type or "detailed"
 
             # ---- ASK MODE: stream the analysis response ----
-            if request.mode == "ask":
-                skip_refinement = request.analysis_type == "raw"
+            if effective_mode == "ask":
+                skip_refinement = effective_analysis_type == "raw"
                 dataset = DATASETS[request.dataset_id]
 
                 # Stream the planning tokens, then send full result
@@ -5578,10 +6314,11 @@ async def agent_stream(request: AgentQueryRequest):
                 canvas_state=request.canvas_state,
                 dataset_id=request.dataset_id,
                 dataset_metadata=dataset_metadata,
-                mode=request.mode,
+                mode=effective_mode,
                 conversation_history=history,
                 confirmed_relationships=request.confirmed_relationships,
                 all_datasets=DATASETS,
+                schema_id=request.schema_id,
             )
 
             # Stream reasoning text
@@ -5661,7 +6398,11 @@ async def unified_agent(request: AgentQueryRequest):
                 return
 
             # ── 1. Resolve scope datasets ─────────────────────────────────────
-            scope_ids = [did for did in DATASETS if did not in MERGED_DATASETS]
+            scope_ids = [
+                did for did in DATASETS
+                if did not in MERGED_DATASETS
+                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+            ]
             if not scope_ids:
                 yield f"event: error\ndata: {json.dumps({'error': 'No datasets loaded. Upload CSV files first.'})}\n\n"
                 return
@@ -5697,11 +6438,153 @@ async def unified_agent(request: AgentQueryRequest):
             # Actual column names in the merged DataFrame — passed to the LLM prompt
             merged_columns = list(working_df.columns)
 
+            # ── 3b. Level 2 sub-router: dashboard vs. analysis_path ───────────
+            #   Keyword pre-filter first (free). Gemma fallback for ambiguous.
+            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
+
+            _CAUSAL_SIGNALS = [
+                "why is", "why are", "why has", "why did", "why have",
+                "what is causing", "what caused", "what's causing",
+                "root cause", "diagnose", "investigate", "dropping",
+                "declining", "what drove", "what is driving the",
+            ]
+            query_lower = request.user_query.lower()
+            # Caller may pass sub_intent when the analysis subtype is already known
+            caller_sub_intent = getattr(request, "sub_intent", None)
+            if caller_sub_intent == "causal":
+                is_causal = True
+            elif caller_sub_intent == "dashboard":
+                is_causal = False
+            elif any(sig in query_lower for sig in _CAUSAL_SIGNALS):
+                is_causal = True
+            else:
+                # Ambiguous — run Gemma sub-classifier
+                try:
+                    sub_raw, _ = formulator.run_gemini_with_usage(
+                        f'Is this query asking to investigate WHY something is happening (causal), '
+                        f'or to get an overview/dashboard (overview)?\n'
+                        f'Query: "{request.user_query}"\n'
+                        f'Reply with ONLY one word: causal or overview',
+                        operation="Query Classification",
+                    )
+                    is_causal = "causal" in sub_raw.lower()
+                except Exception:
+                    is_causal = False
+
+            if is_causal:
+                yield f"event: token\ndata: {json.dumps({'text': '✦ Detected causal question — building investigation path...'})}\n\n"
+                await asyncio.sleep(0)
+
+                path_result = formulator.generate_analysis_path(
+                    query=request.user_query,
+                    schema_context=schema,
+                    all_datasets=DATASETS,
+                    dataset_metadata=DATASET_METADATA,
+                    measure_stats=_compute_measure_stats(scope_ids),
+                    merged_columns=merged_columns,
+                )
+
+                if not path_result:
+                    yield f"event: error\ndata: {json.dumps({'error': 'Analysis path planning failed. Try rephrasing your question.'})}\n\n"
+                    return
+
+                token_usage   = path_result.get("token_usage", {})
+                narrative     = path_result.get("narrative", request.user_query)
+                steps_plan    = path_result.get("analysis_path", [])
+
+                yield f"event: token\ndata: {json.dumps({'text': f'✦ Running {len(steps_plan)} investigation steps...'})}\n\n"
+                await asyncio.sleep(0)
+
+                rendered_steps = []
+                for step in steps_plan:
+                    step_type   = step.get("step_type", "insight_note")
+                    step_id     = step.get("step_id", len(rendered_steps) + 1)
+                    title       = step.get("title", f"Step {step_id}")
+                    pandas_code = step.get("pandas_code", "")
+
+                    if step_type == "metric_summary":
+                        rendered_steps.append({
+                            "step_id":       step_id,
+                            "step_type":     "metric_summary",
+                            "title":         title,
+                            "kpi_value":     step.get("kpi_value", 0),
+                            "kpi_formatted": step.get("kpi_formatted", str(step.get("kpi_value", 0))),
+                            "kpi_delta":     step.get("kpi_delta", None),
+                        })
+                        yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                        await asyncio.sleep(0)
+
+                    elif step_type in ("dimension_breakdown", "time_comparison", "driver_analysis"):
+                        if not pandas_code:
+                            continue
+                        exec_result  = formulator._execute_pandas_code(pandas_code, working_df, title)
+                        exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+                        if exec_success:
+                            result_data = exec_result.get("result_data", [])
+                            result_cols = exec_result.get("result_columns") or (
+                                list(result_data[0].keys()) if result_data else []
+                            )
+                            ds_id      = str(uuid.uuid4())
+                            result_df  = pd.DataFrame(result_data, columns=result_cols)
+                            DATASETS[ds_id] = result_df
+                            DATASET_METADATA[ds_id] = {
+                                "filename": f"path_{ds_id[:8]}",
+                                "dataset_name": title[:60],
+                                "dataset_summary": title,
+                                "columns": [
+                                    {"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""}
+                                    for c in result_df.columns
+                                ],
+                                "is_ephemeral": True, "success": True,
+                            }
+                            x_col  = step.get("x_column", "")
+                            y_col  = step.get("y_column", "")
+                            actual_x = x_col if x_col in result_df.columns else (result_df.columns[0] if len(result_df.columns) > 0 else x_col)
+                            actual_y = y_col if y_col in result_df.columns else (result_df.columns[1] if len(result_df.columns) > 1 else y_col)
+                            rendered_steps.append({
+                                "step_id":    step_id, "step_type": step_type, "title": title,
+                                "chart_type": step.get("chart_type", "bar"),
+                                "datasetId":  ds_id,
+                                "dimensions": [actual_x], "measures": [actual_y],
+                            })
+                            yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                        else:
+                            rendered_steps.append({
+                                "step_id": step_id, "step_type": "insight_note", "title": title,
+                                "content": f"Could not compute: {title}.",
+                            })
+                            yield f"event: token\ndata: {json.dumps({'text': f' ⚠ {title} (fallback)'})}\n\n"
+                        await asyncio.sleep(0)
+
+                    elif step_type == "insight_note":
+                        rendered_steps.append({
+                            "step_id": step_id, "step_type": "insight_note",
+                            "title": title, "content": step.get("content", ""),
+                        })
+                        yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                        await asyncio.sleep(0)
+
+                if not rendered_steps:
+                    yield f"event: error\ndata: {json.dumps({'error': 'No steps produced renderable output.'})}\n\n"
+                    return
+
+                actions_payload = {
+                    "actions": [{
+                        "type":      "create_analysis_path",
+                        "narrative": narrative,
+                        "steps":     rendered_steps,
+                        "reasoning": path_result.get("reasoning", ""),
+                    }],
+                    "reasoning": narrative,
+                }
+                yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
+                yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+                return
+
             yield f"event: token\ndata: {json.dumps({'text': '✦ Planning your analysis...'})}\n\n"
             await asyncio.sleep(0)
 
             # ── 4. Single LLM call — now armed with real merged column names ──
-            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
             result = formulator.unify_and_analyse(
                 objective=request.user_query,
                 schema_context=schema,
@@ -5887,6 +6770,584 @@ async def unified_agent(request: AgentQueryRequest):
 
 
 # =============================================================================
+# Analysis Path — causal investigation path from a single question
+# =============================================================================
+
+@app.post("/analysis-path")
+async def analysis_path(request: AgentQueryRequest):
+    """
+    Analysis Path — takes a causal question (e.g. "Why is revenue dropping?") and:
+      1. Calls generate_analysis_path() — 1 LLM call — to produce a 2–4 step plan
+      2. Executes each pandas_code block natively (no extra LLM calls)
+      3. Registers chart results as ephemeral datasets
+      4. Emits a create_analysis_path SSE action that the frontend renders as a
+         left-to-right flow on the infinite canvas with arrows between steps
+
+    SSE event types mirror /unified-agent: token, actions, done, error.
+    """
+    import uuid as _uuid
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        try:
+            session_id = request.session_id or str(_uuid.uuid4())
+
+            if not request.api_key:
+                yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
+                return
+
+            # ── 1. Resolve scope datasets (same as /unified-agent) ────────────
+            scope_ids = [
+                did for did in DATASETS
+                if did not in MERGED_DATASETS
+                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+            ]
+            if not scope_ids:
+                yield f"event: error\ndata: {json.dumps({'error': 'No datasets loaded. Upload CSV files first.'})}\n\n"
+                return
+
+            yield f"event: token\ndata: {json.dumps({'text': '✦ Reading your data...'})}\n\n"
+            await asyncio.sleep(0)
+
+            # ── 2. Build schema + stats + pre-join (same as /unified-agent) ───
+            schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
+            measure_stats = _compute_measure_stats(scope_ids)
+
+            all_rels = [
+                r for r in DATASET_RELATIONSHIPS
+                if r.get("dataset_a_id") in scope_ids
+                and r.get("dataset_b_id") in scope_ids
+                and r.get("status") == "accepted"
+            ]
+
+            if len(scope_ids) == 1 or not all_rels:
+                working_df = DATASETS[scope_ids[0]]
+            else:
+                primary_id = find_primary_dataset(all_rels, DATASETS) or scope_ids[0]
+                merged_df, _ = build_merged_dataset(primary_id, all_rels, DATASETS)
+                working_df = merged_df if merged_df is not None else DATASETS[primary_id]
+
+            merged_columns = list(working_df.columns)
+
+            flow_type = (request.flow_type or "correlation").lower()
+            _flow_labels = {
+                "correlation": "Correlation Analysis",
+                "trend":       "Trend & Seasonality",
+                "pareto":      "Pareto / Segmentation",
+            }
+            flow_label = _flow_labels.get(flow_type, "Analysis Path")
+
+            yield f"event: token\ndata: {json.dumps({'text': f'✦ Planning {flow_label}...'})}\n\n"
+            await asyncio.sleep(0)
+
+            # ── 3. Single LLM call ─────────────────────────────────────────────
+            formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
+            path_result = formulator.generate_analysis_path(
+                query=request.user_query,
+                schema_context=schema,
+                all_datasets=DATASETS,
+                dataset_metadata=DATASET_METADATA,
+                measure_stats=measure_stats,
+                merged_columns=merged_columns,
+                flow_type=flow_type,
+            )
+
+            if not path_result:
+                yield f"event: error\ndata: {json.dumps({'error': 'Analysis path planning failed. Try rephrasing your question.'})}\n\n"
+                return
+
+            token_usage = path_result.get("token_usage", {})
+            narrative = path_result.get("narrative", request.user_query)
+            steps_plan = path_result.get("analysis_path", [])
+
+            yield f"event: token\ndata: {json.dumps({'text': f'✦ Running {flow_label} — {len(steps_plan)} steps...'})}\n\n"
+            await asyncio.sleep(0)
+
+            # ── 4. Execute each step locally (no LLM) ─────────────────────────
+            rendered_steps = []
+            # Tracks (dim_col, metric_col) from the first successful Pareto bar step
+            # so Step 3 (cumulative %) can be computed deterministically from the
+            # same columns instead of relying on a separately-generated pandas snippet.
+            pareto_bar_context = None
+
+            for step in steps_plan:
+                step_type = step.get("step_type", "insight_note")
+                step_id   = step.get("step_id", len(rendered_steps) + 1)
+                title     = step.get("title", f"Step {step_id}")
+                pandas_code = step.get("pandas_code", "")
+
+                if step_type == "metric_summary":
+                    # KPI card — value from LLM output (pre-computed stats), no execution needed
+                    rendered_steps.append({
+                        "step_id":      step_id,
+                        "step_type":    "metric_summary",
+                        "title":        title,
+                        "kpi_value":    step.get("kpi_value", 0),
+                        "kpi_formatted": step.get("kpi_formatted", str(step.get("kpi_value", 0))),
+                        "kpi_delta":    step.get("kpi_delta", None),
+                    })
+                    yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                    await asyncio.sleep(0)
+
+                elif step_type in ("dimension_breakdown", "time_comparison", "driver_analysis"):
+                    # Chart step — execute pandas code and register ephemeral dataset
+                    if not pandas_code:
+                        continue
+
+                    # ── Pareto Step 3 short-circuit ─────────────────────────────
+                    # If this is the cumulative-% step in a Pareto flow AND we
+                    # already know the bar chart's dim/metric columns, bypass the
+                    # LLM's pandas code entirely and compute the Pareto curve
+                    # deterministically — guaranteeing the same sort order as Step 2.
+                    _pareto_override_done = False
+                    if (
+                        flow_type == "pareto"
+                        and step_type == "dimension_breakdown"
+                        and step.get("y_column") == "cumulative_pct"
+                        and pareto_bar_context is not None
+                    ):
+                        try:
+                            _dim, _met = pareto_bar_context
+                            _g = working_df.groupby(_dim)[_met].sum().reset_index()
+                            _g = _g.sort_values(_met, ascending=False).reset_index(drop=True)
+                            _total = float(_g[_met].sum())
+                            _g["cumulative_pct"] = (_g[_met].cumsum() / _total * 100).round(2)
+                            result_df = _g[[_dim, "cumulative_pct"]].copy()
+
+                            ds_id = str(uuid.uuid4())
+                            DATASETS[ds_id] = result_df
+                            DATASET_METADATA[ds_id] = {
+                                "filename":        f"path_{ds_id[:8]}",
+                                "dataset_name":    title[:60],
+                                "dataset_summary": title,
+                                "columns": [
+                                    {"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""}
+                                    for c in result_df.columns
+                                ],
+                                "is_ephemeral": True,
+                                "success": True,
+                            }
+                            rendered_steps.append({
+                                "step_id":    step_id,
+                                "step_type":  step_type,
+                                "title":      title,
+                                "chart_type": "line",
+                                "datasetId":  ds_id,
+                                "dimensions": [_dim],
+                                "measures":   ["cumulative_pct"],
+                            })
+                            yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                            _pareto_override_done = True
+                        except Exception as _pe:
+                            print(f"⚠️ Pareto Step 3 deterministic compute failed ({_pe}); falling back to LLM code")
+                        await asyncio.sleep(0)
+
+                    if _pareto_override_done:
+                        continue
+
+                    exec_result = formulator._execute_pandas_code(pandas_code, working_df, title)
+                    exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+
+                    if exec_success:
+                        result_data = exec_result.get("result_data", [])
+                        result_cols = exec_result.get("result_columns") or (
+                            list(result_data[0].keys()) if result_data else []
+                        )
+
+                        ds_id = str(uuid.uuid4())
+                        result_df = pd.DataFrame(result_data, columns=result_cols)
+                        DATASETS[ds_id] = result_df
+                        DATASET_METADATA[ds_id] = {
+                            "filename":        f"path_{ds_id[:8]}",
+                            "dataset_name":    title[:60],
+                            "dataset_summary": title,
+                            "columns": [
+                                {"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""}
+                                for c in result_df.columns
+                            ],
+                            "is_ephemeral": True,
+                            "success": True,
+                        }
+
+                        # Resolve x/y columns to actual result_df columns
+                        x_col = step.get("x_column", "")
+                        y_col = step.get("y_column", "")
+                        actual_x = x_col if x_col in result_df.columns else (result_df.columns[0] if len(result_df.columns) > 0 else x_col)
+                        actual_y = y_col if y_col in result_df.columns else (result_df.columns[1] if len(result_df.columns) > 1 else y_col)
+
+                        # Capture Pareto bar chart columns for Step 3 deterministic compute
+                        if flow_type == "pareto" and pareto_bar_context is None:
+                            pareto_bar_context = (actual_x, actual_y)
+
+                        rendered_steps.append({
+                            "step_id":    step_id,
+                            "step_type":  step_type,
+                            "title":      title,
+                            "chart_type": step.get("chart_type", "bar"),
+                            "datasetId":  ds_id,
+                            "dimensions": [actual_x],
+                            "measures":   [actual_y],
+                        })
+                        yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                    else:
+                        # Execution failed — degrade to insight_note with actual error
+                        raw_error_msgs = exec_result.get("reasoning_steps", [])
+                        raw_error = raw_error_msgs[0] if raw_error_msgs else exec_result.get("answer", "unknown error")
+                        exec_error_text = str(raw_error).replace("❌ Code execution failed: ", "").strip()
+                        rendered_steps.append({
+                            "step_id":   step_id,
+                            "step_type": "insight_note",
+                            "title":     f"⚠ {title} — Computation Failed",
+                            "content":   f"Could not compute **{title}**.\n\nError: {exec_error_text[:400]}",
+                        })
+                        yield f"event: token\ndata: {json.dumps({'text': f' ⚠ {title} (failed)'})}\n\n"
+                    await asyncio.sleep(0)
+
+                elif step_type == "insight_note":
+                    rendered_steps.append({
+                        "step_id":   step_id,
+                        "step_type": "insight_note",
+                        "title":     title,
+                        "content":   step.get("content", ""),
+                    })
+                    yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                    await asyncio.sleep(0)
+
+            if not rendered_steps:
+                yield f"event: error\ndata: {json.dumps({'error': 'No steps produced renderable output.'})}\n\n"
+                return
+
+            # ── 4b. Replace LLM-planned insight_note with data-driven content ─
+            # The LLM writes insight_note content before any pandas code runs, so
+            # it uses training-data priors instead of actual results. For trend
+            # and pareto flows, overwrite with statistics derived from the real
+            # executed DataFrames. Correlation flow keeps LLM text (interpretive).
+            if flow_type in ("trend", "pareto"):
+                derived = _derive_insight_from_results(
+                    rendered_steps, flow_type,
+                    user_query=request.user_query,
+                    formulator=formulator,
+                )
+                if derived:
+                    for rs in rendered_steps:
+                        if rs.get("step_type") == "insight_note":
+                            rs["content"] = derived
+                            break  # replace only the first insight_note
+
+            # ── 5. Emit create_analysis_path action ────────────────────────────
+            actions_payload = {
+                "actions": [{
+                    "type":      "create_analysis_path",
+                    "narrative": narrative,
+                    "steps":     rendered_steps,
+                    "reasoning": path_result.get("reasoning", ""),
+                }],
+                "reasoning": narrative,
+            }
+
+            yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        }
+    )
+
+
+# =============================================================================
+# Agentic Analyze — fully autonomous analysis with zero user query
+# =============================================================================
+
+@app.post("/agentic-analyze")
+async def agentic_analyze(request: AgentQueryRequest):
+    """
+    Agentic Mode — The AI reads loaded datasets, generates its own analytical
+    objective, builds a dashboard, and optionally investigates detected anomalies.
+    No user query is required.
+
+    Flow:
+      1. Build schema + measure_stats (same helpers as /unified-agent, zero LLM)
+      2. Gemma: generate_agentic_objective() → primary_objective + anomaly_question
+      3. unify_and_analyse(primary_objective) → dashboard
+      4. If anomaly_question: generate_analysis_path() → investigation flow
+    """
+    import uuid as _uuid
+
+    async def event_stream() -> AsyncGenerator[str, None]:
+        try:
+            session_id = request.session_id or str(_uuid.uuid4())
+
+            if not request.api_key:
+                yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
+                return
+
+            scope_ids = [
+                did for did in DATASETS
+                if did not in MERGED_DATASETS
+                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+            ]
+            if not scope_ids:
+                yield f"event: error\ndata: {json.dumps({'error': 'No datasets loaded. Upload CSV files first.'})}\n\n"
+                return
+
+            yield f"event: token\ndata: {json.dumps({'text': '✦ Reading your data...'})}\n\n"
+            await asyncio.sleep(0)
+
+            schema        = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
+            measure_stats = _compute_measure_stats(scope_ids)
+
+            all_rels = [
+                r for r in DATASET_RELATIONSHIPS
+                if r.get("dataset_a_id") in scope_ids
+                and r.get("dataset_b_id") in scope_ids
+                and r.get("status") == "accepted"
+            ]
+            if len(scope_ids) == 1 or not all_rels:
+                working_df = DATASETS[scope_ids[0]]
+                join_desc  = "single table — no join"
+            else:
+                primary_id = find_primary_dataset(all_rels, DATASETS) or scope_ids[0]
+                merged_df, join_desc = build_merged_dataset(primary_id, all_rels, DATASETS)
+                working_df = merged_df if merged_df is not None else DATASETS[primary_id]
+
+            merged_columns = list(working_df.columns)
+
+            # Canvas shape count for context
+            canvas_state    = request.canvas_state or {}
+            canvas_shapes   = canvas_state.get("shapes", []) if isinstance(canvas_state, dict) else []
+            canvas_shape_count = len(canvas_shapes)
+
+            formulator = GeminiDataFormulator(
+                api_key=request.api_key, model=request.model, gemma_model=request.gemma_model
+            )
+
+            # ── Gemma: generate the objective ────────────────────────────────
+            yield f"event: token\ndata: {json.dumps({'text': '✦ Identifying key metrics and patterns...'})}\n\n"
+            await asyncio.sleep(0)
+
+            agentic_obj = formulator.generate_agentic_objective(
+                schema_context=schema,
+                measure_stats=measure_stats,
+                dataset_metadata=DATASET_METADATA,
+                canvas_shape_count=canvas_shape_count,
+            )
+
+            primary_objective = agentic_obj.get("primary_objective", "Provide a comprehensive data overview")
+            key_metrics       = agentic_obj.get("key_metrics", [])
+            anomaly_question  = agentic_obj.get("anomaly_question")
+            narrative         = agentic_obj.get("narrative", "")
+
+            if narrative:
+                yield f"event: token\ndata: {json.dumps({'text': f'✦ {narrative}'})}\n\n"
+            if key_metrics:
+                metrics_str = ', '.join(key_metrics[:3])
+                yield f"event: token\ndata: {json.dumps({'text': f'✦ Focusing on: {metrics_str}'})}\n\n"
+            await asyncio.sleep(0)
+
+            # ── Dashboard: unify_and_analyse ─────────────────────────────────
+            yield f"event: token\ndata: {json.dumps({'text': '✦ Building your dashboard...'})}\n\n"
+            await asyncio.sleep(0)
+
+            result = formulator.unify_and_analyse(
+                objective=primary_objective,
+                schema_context=schema,
+                all_datasets=DATASETS,
+                dataset_metadata=DATASET_METADATA,
+                measure_stats=measure_stats,
+                merged_columns=merged_columns,
+            )
+
+            if not result:
+                yield f"event: error\ndata: {json.dumps({'error': 'Agentic analysis failed to produce a dashboard.'})}\n\n"
+                return
+
+            token_usage     = result.get("token_usage", {})
+            analyses        = result.get("analyses", [])
+            dashboard_elements = []
+            analyses_detail    = []
+
+            for q in analyses:
+                q_label    = q.get("question", "Analysis")
+                q_code     = q.get("pandas_code", "")
+                chart_t    = q.get("chart_type", "bar")
+                exec_result = formulator._execute_pandas_code(q_code, working_df, q_label) if q_code else {}
+                exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+                grounded_insight = q.get("insight", "")
+
+                if exec_success:
+                    result_data = exec_result.get("result_data", [])
+                    result_cols = exec_result.get("result_columns") or (
+                        list(result_data[0].keys()) if result_data else []
+                    )
+                    ds_id      = str(uuid.uuid4())
+                    result_df  = pd.DataFrame(result_data, columns=result_cols)
+                    DATASETS[ds_id] = result_df
+                    DATASET_METADATA[ds_id] = {
+                        "filename": f"agentic_{ds_id[:8]}",
+                        "dataset_name": q_label[:60],
+                        "dataset_summary": q_label,
+                        "columns": [
+                            {"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""}
+                            for c in result_df.columns
+                        ],
+                        "is_ephemeral": True, "success": True,
+                    }
+                    dims    = [result_df.columns[0]] if len(result_df.columns) > 0 else []
+                    measures = [result_df.columns[1]] if len(result_df.columns) > 1 else []
+                    dashboard_elements.append({
+                        "type": "chart", "datasetId": ds_id,
+                        "dimensions": dims, "measures": measures,
+                        "chartType": chart_t, "agg": "sum",
+                        "reasoning": q_label,
+                    })
+
+                if grounded_insight:
+                    dashboard_elements.append({
+                        "type": "insight", "text": f"**{q_label}**\n{grounded_insight}",
+                        "reasoning": grounded_insight,
+                    })
+
+                analyses_detail.append({
+                    "question": q_label, "insight": grounded_insight,
+                    "python_code": q_code, "chart_type": chart_t, "success": exec_success,
+                })
+                yield f"event: token\ndata: {json.dumps({'text': f' ✓ {q_label[:50]}'})}\n\n"
+                await asyncio.sleep(0)
+
+            kpi_elements = []
+            for kpi in result.get("kpis", []):
+                kpi_elements.append({
+                    "type": "kpi", "query": kpi.get("label", "Metric"),
+                    "value": kpi.get("value", 0),
+                    "formatted_value": kpi.get("formatted", str(kpi.get("value", 0))),
+                    "reasoning": kpi.get("label", "Key metric"),
+                })
+            dashboard_elements = kpi_elements + dashboard_elements
+
+            if dashboard_elements:
+                merge_info_str = join_desc if join_desc != "single table — no join" else None
+                dashboard_payload = {
+                    "actions": [{
+                        "type":            "create_dashboard",
+                        "dashboardType":   "agentic",
+                        "layoutStrategy":  result.get("layout", "kpi-dashboard"),
+                        "elements":        dashboard_elements,
+                        "reasoning":       primary_objective,
+                        "analyses_detail": analyses_detail,
+                        "includeInsights": False,
+                    }],
+                    "reasoning":  primary_objective,
+                    "merge_info": merge_info_str,
+                }
+                yield f"event: actions\ndata: {json.dumps(dashboard_payload)}\n\n"
+                await asyncio.sleep(0)
+
+            # ── Optional anomaly investigation ────────────────────────────────
+            if anomaly_question:
+                yield f"event: token\ndata: {json.dumps({'text': f'✦ Investigating anomaly: {anomaly_question[:80]}'})}\n\n"
+                await asyncio.sleep(0)
+
+                path_result = formulator.generate_analysis_path(
+                    query=anomaly_question,
+                    schema_context=schema,
+                    all_datasets=DATASETS,
+                    dataset_metadata=DATASET_METADATA,
+                    measure_stats=measure_stats,
+                    merged_columns=merged_columns,
+                )
+
+                if path_result:
+                    path_token_usage = path_result.get("token_usage", {})
+                    narrative_path   = path_result.get("narrative", anomaly_question)
+                    steps_plan       = path_result.get("analysis_path", [])
+                    rendered_steps   = []
+
+                    for step in steps_plan:
+                        step_type   = step.get("step_type", "insight_note")
+                        step_id     = step.get("step_id", len(rendered_steps) + 1)
+                        title       = step.get("title", f"Step {step_id}")
+                        pandas_code = step.get("pandas_code", "")
+
+                        if step_type == "metric_summary":
+                            rendered_steps.append({
+                                "step_id": step_id, "step_type": "metric_summary", "title": title,
+                                "kpi_value": step.get("kpi_value", 0),
+                                "kpi_formatted": step.get("kpi_formatted", str(step.get("kpi_value", 0))),
+                                "kpi_delta": step.get("kpi_delta", None),
+                            })
+                        elif step_type in ("dimension_breakdown", "time_comparison", "driver_analysis"):
+                            if pandas_code:
+                                exec_r = formulator._execute_pandas_code(pandas_code, working_df, title)
+                                if exec_r.get("success") and exec_r.get("result_type") == "table":
+                                    rd   = exec_r.get("result_data", [])
+                                    rc   = exec_r.get("result_columns") or (list(rd[0].keys()) if rd else [])
+                                    dsid = str(uuid.uuid4())
+                                    rdf  = pd.DataFrame(rd, columns=rc)
+                                    DATASETS[dsid] = rdf
+                                    DATASET_METADATA[dsid] = {
+                                        "filename": f"agentic_path_{dsid[:8]}", "dataset_name": title[:60],
+                                        "dataset_summary": title,
+                                        "columns": [{"name": c, "type": _infer_col_type(c, rdf, {}), "description": ""} for c in rdf.columns],
+                                        "is_ephemeral": True, "success": True,
+                                    }
+                                    ax = step.get("x_column", "")
+                                    ay = step.get("y_column", "")
+                                    ax = ax if ax in rdf.columns else (rdf.columns[0] if len(rdf.columns) > 0 else ax)
+                                    ay = ay if ay in rdf.columns else (rdf.columns[1] if len(rdf.columns) > 1 else ay)
+                                    rendered_steps.append({
+                                        "step_id": step_id, "step_type": step_type, "title": title,
+                                        "chart_type": step.get("chart_type", "bar"),
+                                        "datasetId": dsid, "dimensions": [ax], "measures": [ay],
+                                    })
+                                else:
+                                    rendered_steps.append({"step_id": step_id, "step_type": "insight_note", "title": title, "content": f"Could not compute: {title}."})
+                        elif step_type == "insight_note":
+                            rendered_steps.append({"step_id": step_id, "step_type": "insight_note", "title": title, "content": step.get("content", "")})
+
+                        yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                        await asyncio.sleep(0)
+
+                    if rendered_steps:
+                        path_payload = {
+                            "actions": [{
+                                "type":      "create_analysis_path",
+                                "narrative": narrative_path,
+                                "steps":     rendered_steps,
+                                "reasoning": path_result.get("reasoning", ""),
+                            }],
+                            "reasoning": narrative_path,
+                        }
+                        yield f"event: actions\ndata: {json.dumps(path_payload)}\n\n"
+                        token_usage = {k: token_usage.get(k, 0) + path_token_usage.get(k, 0) for k in set(token_usage) | set(path_token_usage)}
+
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        }
+    )
+
+
+# =============================================================================
 # Smart Chart — single-chart variant of the Unified pipeline
 # =============================================================================
 
@@ -5909,7 +7370,11 @@ async def smart_chart(request: SmartChartRequest):
         raise HTTPException(status_code=400, detail="API key required")
 
     # ── 1. Resolve scope datasets ─────────────────────────────────────────
-    scope_ids = [did for did in DATASETS if did not in MERGED_DATASETS]
+    scope_ids = [
+                did for did in DATASETS
+                if did not in MERGED_DATASETS
+                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+            ]
     if not scope_ids:
         raise HTTPException(status_code=400, detail="No datasets loaded. Upload CSV files first.")
 
@@ -5936,7 +7401,7 @@ async def smart_chart(request: SmartChartRequest):
     schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
 
     # ── 4. Single LLM call ────────────────────────────────────────────────
-    formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model)
+    formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
     result = formulator.generate_single_chart_code(
         user_request=request.user_request,
         schema_context=schema,
@@ -5954,12 +7419,26 @@ async def smart_chart(request: SmartChartRequest):
     chart_type  = result["chart_type"]
     title       = result["title"]
 
-    # ── 5. Execute pandas code natively ───────────────────────────────────
+    # ── 5. Execute pandas code natively (with one self-healing retry) ─────
     exec_result = formulator._execute_pandas_code(pandas_code, working_df, request.user_request)
 
     if not exec_result.get("success") or exec_result.get("result_type") != "table":
-        error_hint = exec_result.get("answer", "Code execution returned no tabular result.")
-        raise HTTPException(status_code=422, detail=f"Pandas execution failed: {error_hint}")
+        exec_error = exec_result.get("answer", "Code execution returned no tabular result.")
+        print(f"⚠️ First execution failed, attempting self-heal: {exec_error}")
+        fixed_code = formulator.fix_pandas_code(
+            pandas_code, exec_error, request.user_request,
+            working_df.columns.tolist()
+        )
+        if fixed_code:
+            exec_result = formulator._execute_pandas_code(fixed_code, working_df, request.user_request)
+            if exec_result.get("success") and exec_result.get("result_type") == "table":
+                pandas_code = fixed_code
+                print("✅ Self-heal succeeded on retry")
+            else:
+                error_hint = exec_result.get("answer", exec_error)
+                raise HTTPException(status_code=422, detail=f"Pandas execution failed: {error_hint}")
+        else:
+            raise HTTPException(status_code=422, detail=f"Pandas execution failed: {exec_error}")
 
     result_data = exec_result.get("result_data", [])
     if not result_data:
@@ -5970,6 +7449,8 @@ async def smart_chart(request: SmartChartRequest):
     # ── 6. Register as ephemeral dataset ──────────────────────────────────
     ds_id = str(uuid.uuid4())
     result_df = pd.DataFrame(result_data, columns=result_cols)
+    result_df = _clean_dataframe_for_json(result_df)
+    result_data = result_df.to_dict(orient='records')
     DATASETS[ds_id] = result_df
     DATASET_METADATA[ds_id] = {
         "filename":        f"smart_{ds_id[:8]}",
@@ -6244,6 +7725,7 @@ class QueryEngineRequest(BaseModel):
     dataset_ids: Optional[List[str]] = None  # None = use all uploaded datasets
     api_key: Optional[str] = None
     model: str = "gemini-2.5-flash"
+    gemma_model: Optional[str] = None
 
 
 @app.post("/query-engine")
@@ -6278,7 +7760,7 @@ async def query_engine_endpoint(request: QueryEngineRequest):
 
         # ── 3. Single-call plan + code generation (LLM Call 1) ───────────────
         #    Falls back transparently to the original 2-call path on any failure.
-        formulator = GeminiDataFormulator(api_key=request.api_key)
+        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
 
         pag = formulator.plan_and_generate(
             request.user_query,

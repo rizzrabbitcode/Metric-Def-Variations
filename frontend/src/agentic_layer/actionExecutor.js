@@ -5,7 +5,7 @@
 
 import { ACTION_TYPES, AGENT_CONFIG, ACTION_WEIGHTS } from './types';
 import { getEChartsDefaultType, ECHARTS_TYPES } from '../charts/echartsRegistry';
-import { LayoutManager, arrangeKPIDashboard } from './layoutManager';
+import { LayoutManager, arrangeKPIDashboard, arrangeAnalysisFlow } from './layoutManager';
 import { organizeCanvas, calculateBounds } from './canvasOrganizer';
 import { executeDrawingActions } from './tldrawAgent';
 import { rateLimiter } from './rateLimiter';
@@ -169,17 +169,131 @@ async function executeAction(action, context) {
       return distributeShapesAction(action, context);
     case ACTION_TYPES.SMART_PLACE:
       return smartPlaceAction(action, context);
+    case ACTION_TYPES.CREATE_ANALYSIS_PATH:
+      return await createAnalysisPathAction(action, context);
     default:
       throw new Error(`Unknown action type: ${action.type}`);
   }
 }
 
 /**
- * Create a chart on the canvas
+ * Create a chart via /smart-chart (pandas-code-first).
+ * Called when the agent supplies a user_request field on a create_chart action.
+ * The backend writes pandas code from the raw dataset so it can handle any
+ * analytics: rankings, filters, ratios, percentages, derived columns, etc.
+ */
+async function createSmartChartAction(action, context) {
+  const {
+    API, apiKey, model, gemmaModel, setNodes, figureFromPayload, trackChartCreatedByAI,
+  } = context;
+
+  console.log(`✦ createSmartChartAction: "${action.user_request}"`);
+
+  const response = await fetch(`${API}/smart-chart`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      user_request: action.user_request,
+      api_key: apiKey,
+      model: model || 'gemini-2.5-flash',
+      gemma_model: gemmaModel || undefined,
+    }),
+  });
+
+  if (!response.ok) {
+    const error = await response.text();
+    throw new Error(`Smart chart creation failed: ${error}`);
+  }
+
+  const chart = await response.json();
+
+  const position = calculatePosition(action.position, action, context);
+
+  const finalDimensions = chart.dimensions || action.dimensions || [];
+  const finalMeasures   = chart.measures   || action.measures   || [];
+
+  const defaultChartType = getEChartsDefaultType(finalDimensions.length, finalMeasures.length);
+  const chartTypeHint    = chart.chart_type_hint || action.chartType;
+  let chartTypeId        = chartTypeHint || defaultChartType.id;
+
+  const requestedType = ECHARTS_TYPES[chartTypeId.toUpperCase()];
+  if (requestedType && !requestedType.isSupported(finalDimensions.length, finalMeasures.length)) {
+    chartTypeId = defaultChartType.id;
+  }
+
+  const figure = figureFromPayload
+    ? figureFromPayload(chart, chartTypeId)
+    : { data: chart.data || [], layout: chart.layout || {} };
+
+  const chartWidth  = action.width  || AGENT_CONFIG.DEFAULT_CHART_WIDTH;
+  const chartHeight = action.height || AGENT_CONFIG.DEFAULT_CHART_HEIGHT;
+  const chartId     = chart.chart_id;
+
+  setNodes(nodes => nodes.concat({
+    id: chartId,
+    type: 'chart',
+    position,
+    draggable: true,
+    selectable: false,
+    data: {
+      title:            chart.title || action.user_request?.slice(0, 80) || 'Smart Chart',
+      figure,
+      chartType:        chartTypeId,
+      dimensions:       finalDimensions,
+      measures:         finalMeasures,
+      table:            chart.table || [],
+      statistics:       chart.statistics || {},
+      agg:              chart.agg || 'sum',
+      datasetId:        chart.dataset_id,
+      sourceDatasetId:  chart.source_dataset_id || chart.dataset_id,
+      selected:         false,
+      filters:          chart.filters || {},
+      sortOrder:        chart.sort_order || 'dataset',
+      width:            chartWidth,
+      height:           chartHeight,
+      isDerived:        chart.is_derived || false,
+      parentChartId:    chart.parent_chart_id || null,
+      transformationSteps: chart.transformation_steps || null,
+      createdBy:        'agent',
+      createdByQuery:   context.currentQuery || null,
+      creationReasoning: action.reasoning || null,
+      createdAt:        new Date().toISOString(),
+      isNewlyCreated:   true,
+    },
+  }));
+
+  console.log(`✅ Smart chart created: ${chartId} (${finalDimensions.join(',')} × ${finalMeasures.join(',')})`);
+
+  if (trackChartCreatedByAI) trackChartCreatedByAI();
+
+  return {
+    chartId,
+    position,
+    dimensions: finalDimensions,
+    measures:   finalMeasures,
+    chartType:  chartTypeId,
+    width:      chartWidth,
+    height:     chartHeight,
+  };
+}
+
+/**
+ * Create a chart on the canvas.
+ * Routes to /smart-chart when the agent supplies a user_request (NL description),
+ * otherwise falls back to /charts for manual dim/measure selection.
  */
 async function createChartAction(action, context) {
-  const { API, datasetId, apiKey, model, setNodes, figureFromPayload, trackChartCreatedByAI } = context;
-  
+  // Route to smart-chart when the agent provides a natural-language user_request.
+  // /smart-chart writes pandas code from the raw dataset and handles any analytics
+  // natively — no separate transform step needed.
+  if (action.user_request) {
+    return createSmartChartAction(action, context);
+  }
+
+  const {
+    API, datasetId, apiKey, model, gemmaModel, setNodes, figureFromPayload, trackChartCreatedByAI,
+  } = context;
+
   // Step 1: Create base chart — pass all AI-supplied data parameters
   const response = await fetch(`${API}/charts`, {
     method: 'POST',
@@ -188,6 +302,7 @@ async function createChartAction(action, context) {
       dataset_id: datasetId,
       dimensions: action.dimensions,
       measures: action.measures,
+      top_k: action.top_k || undefined,
       agg: action.agg || 'sum',
       filters: action.filters || {},
       sort_order: action.sort_order || 'dataset'
@@ -201,10 +316,10 @@ async function createChartAction(action, context) {
   
   let chart = await response.json();
   
-  // Step 2: If AI requested a data transformation, apply it via the transform endpoint
-  // This handles derived columns (profit/unit, margin %), filtered subsets, top-k, normalize, etc.
+  // Step 2: If a transform_prompt was explicitly set (legacy path), apply it.
+  // New agent actions use user_request (routed above) and don't need this.
   if (action.transform_prompt && chart.chart_id) {
-    console.log(`🔄 Applying AI-requested transform: "${action.transform_prompt}"`);
+    console.log(`🔄 Applying legacy transform_prompt: "${action.transform_prompt}"`);
     try {
       const transformResponse = await fetch(`${API}/chart-transform`, {
         method: 'POST',
@@ -213,7 +328,8 @@ async function createChartAction(action, context) {
           chart_id: chart.chart_id,
           user_prompt: action.transform_prompt,
           api_key: apiKey,
-          model: model || 'gemini-2.5-flash'
+          model: model || 'gemini-2.5-flash',
+          gemma_model: gemmaModel || undefined,
         })
       });
       
@@ -221,7 +337,7 @@ async function createChartAction(action, context) {
         const transformed = await transformResponse.json();
         if (transformed.success) {
           console.log(`✅ Transform applied:`, transformed.transformation_steps);
-          chart = transformed; // Use transformed chart (new chart_id, new table, updated dimensions/measures)
+          chart = transformed;
         } else {
           console.warn(`⚠️ Transform returned success:false, using base chart`);
         }
@@ -325,7 +441,7 @@ async function createChartAction(action, context) {
  * Falls back to /ai-calculate-metric endpoint only if no pre-computed value
  */
 async function createKPIAction(action, context) {
-  const { API, datasetId, apiKey, model, setNodes, getViewportCenter, kpiIndex = 0, useAbsolutePosition = false } = context;
+  const { API, datasetId, apiKey, model, gemmaModel, setNodes, getViewportCenter, kpiIndex = 0, useAbsolutePosition = false } = context;
   
   let value, formattedValue, explanation;
   
@@ -350,7 +466,8 @@ async function createKPIAction(action, context) {
         user_query: action.query,
         dataset_id: datasetId,
         api_key: apiKey,
-        model: model || 'gemini-2.5-flash'
+        model: model || 'gemini-2.5-flash',
+        gemma_model: gemmaModel || undefined,
       })
     });
     
@@ -598,7 +715,7 @@ function findNodeById(nodeId, nodes) {
  * Generate AI insights for an existing chart
  */
 async function generateChartInsightsAction(action, context) {
-  const { API, apiKey, model, nodes, trackAIInsight, editor } = context;
+  const { API, apiKey, model, gemmaModel, nodes, trackAIInsight, editor } = context;
   
   if (!apiKey) {
     throw new Error('API key is required for generating insights');
@@ -622,7 +739,8 @@ async function generateChartInsightsAction(action, context) {
       chart_id: action.chartId,
       api_key: apiKey,
       user_context: action.userContext || '',
-      model: model || 'gemini-2.5-flash'
+      model: model || 'gemini-2.5-flash',
+      gemma_model: gemmaModel || undefined,
     })
   });
   
@@ -706,7 +824,7 @@ async function generateChartInsightsAction(action, context) {
  * Answer free-form AI query about data
  */
 async function aiQueryAction(action, context) {
-  const { API, apiKey, datasetId, model, setNodes, nodes, editor, mode } = context;
+  const { API, apiKey, datasetId, model, gemmaModel, setNodes, nodes, editor, mode } = context;
   
   if (!apiKey) {
     throw new Error('API key is required for AI queries');
@@ -735,7 +853,8 @@ async function aiQueryAction(action, context) {
   const requestPayload = {
     user_query: action.query,
     api_key: apiKey,
-    model: model || 'gemini-2.5-flash'
+    model: model || 'gemini-2.5-flash',
+    gemma_model: gemmaModel || undefined,
   };
   
   if (chartIdToUse) {
@@ -966,16 +1085,24 @@ async function createDashboardAction(action, context) {
     };
     
     if (element.type === 'chart') {
-      // Create chart using existing logic
+      // Create chart using existing logic.
+      // Propagate user_request so createChartAction routes to /smart-chart
+      // when the element carries a natural-language description.
       const chartAction = {
         type: 'create_chart',
-        dimensions: element.dimensions,
-        measures: element.measures,
-        chartType: element.chartType,
-        position: 'center',
-        reasoning: element.reasoning,
-        width: element.size?.w,
-        height: element.size?.h
+        user_request:    element.user_request || undefined,
+        dimensions:      element.dimensions,
+        measures:        element.measures,
+        top_k:           element.top_k,
+        chartType:       element.chartType,
+        position:        'center',
+        reasoning:       element.reasoning,
+        agg:             element.agg,
+        filters:         element.filters,
+        sort_order:      element.sort_order,
+        transform_prompt: element.transform_prompt, // legacy — kept for backward compat
+        width:           element.size?.w,
+        height:          element.size?.h,
       };
       
       try {
@@ -1597,6 +1724,277 @@ function highlightElementAction(action, context) {
 }
 
 /**
+ * Create Analysis Path — places a causal investigation sequence on the canvas.
+ * Uses the pre-executed steps from the /analysis-path SSE endpoint.
+ * Layout: narrative header above, steps left-to-right with arrow connectors.
+ */
+async function createAnalysisPathAction(action, context) {
+  const { setNodes, getViewportCenter, editor, nodes, API, datasetId, apiKey, model,
+          gemmaModel, updateTokenUsage,
+          figureFromPayload, trackChartCreatedByAI } = context;
+
+  const narrative = action.narrative || 'Analysis Path';
+  const steps     = action.steps    || [];
+
+  if (steps.length === 0) {
+    console.warn('⚠️ create_analysis_path: no steps provided');
+    return { created: false, stepsCreated: 0 };
+  }
+
+  console.log(`🔍 Creating analysis path: ${steps.length} steps`);
+
+  // Anchor — place the path starting at viewport center-left
+  const vc = getViewportCenter();
+  const anchor = { x: vc.x - 100, y: vc.y };
+
+  // Compute layout (positions + connectors)
+  const { header, arranged, connectors } = arrangeAnalysisFlow(narrative, steps, anchor);
+
+  // 1. Render narrative header textbox
+  setNodes(prev => prev.concat({
+    id:        header.id,
+    type:      'textbox',
+    position:  header.position,
+    draggable: true,
+    selectable: false,
+    data: header.data,
+  }));
+
+  // 2. Render each step card
+  const renderedNodeIds = [];
+  const chartInsightTargets = []; // collects { chartId, insightPosition, insightSize, stepTitle }
+
+  // Pre-locate the summary slot (last item in arranged, if present)
+  const summarySlotItem = arranged.find(a => a.step_type === 'summary_slot') || null;
+
+  for (const item of arranged) {
+    const step     = item.data;
+    const stepType = item.step_type; // use item.step_type for slots (data may be bare obj)
+    const position = item.position;
+    const size     = item.size;
+
+    // Slots are pre-allocated positions — skip rendering them; they are filled asynchronously
+    if (stepType === 'insight_slot' || stepType === 'summary_slot') continue;
+
+    if (stepType === 'metric_summary') {
+      // KPI card
+      const kpiAction = {
+        type:            'create_kpi',
+        query:           step.title,
+        value:           step.kpi_value ?? 0,
+        formatted_value: step.kpi_formatted ?? String(step.kpi_value ?? 0),
+        delta:           step.kpi_delta ?? null,
+        reasoning:       step.title,
+        width:           size.w,
+        height:          size.h,
+      };
+      try {
+        await createKPIAction(kpiAction, {
+          ...context,
+          getViewportCenter: () => position,
+          useAbsolutePosition: true,
+        });
+        renderedNodeIds.push(item.id);
+      } catch (err) {
+        console.error(`❌ Analysis path KPI failed: ${step.title}`, err);
+      }
+
+    } else if (['dimension_breakdown', 'time_comparison', 'driver_analysis'].includes(stepType)) {
+      // Chart card — ephemeral dataset already registered on the backend
+      const chartAction = {
+        type:       'create_chart',
+        dimensions: step.dimensions || [],
+        measures:   step.measures   || [],
+        chartType:  step.chart_type || 'bar',
+        agg:        'sum',
+        reasoning:  step.title,
+        width:      size.w,
+        height:     size.h,
+      };
+      try {
+        const chartResult = await createChartAction(chartAction, {
+          ...context,
+          datasetId: step.datasetId || datasetId,
+          getViewportCenter: () => position,
+        });
+        renderedNodeIds.push(item.id);
+        if (chartResult?.chartId) {
+          // Find the pre-allocated insight_slot that follows this chart in arranged
+          const insightSlotItem = arranged.find(
+            a => a.step_type === 'insight_slot' && a.data?._forChartStepId === step.step_id
+          );
+          chartInsightTargets.push({
+            chartId:         chartResult.chartId,
+            insightPosition: insightSlotItem ? insightSlotItem.position : { x: position.x, y: position.y + size.h + 20 },
+            insightSize:     insightSlotItem ? insightSlotItem.size    : { w: size.w, h: 200 },
+            stepTitle:       step.title,
+          });
+        }
+      } catch (err) {
+        console.error(`❌ Analysis path chart failed: ${step.title}`, err);
+      }
+
+    } else if (stepType === 'insight_note') {
+      // Insight textbox
+      const insightAction = {
+        type:      'create_insight',
+        text:      `**${step.title}**\n\n${step.content || ''}`,
+        reasoning: step.title,
+        width:     size.w,
+        height:    size.h,
+      };
+      try {
+        createInsightAction(insightAction, {
+          ...context,
+          getViewportCenter: () => position,
+        });
+        renderedNodeIds.push(item.id);
+      } catch (err) {
+        console.error(`❌ Analysis path insight failed: ${step.title}`, err);
+      }
+    }
+
+    // Small visual delay for progressive rendering
+    await new Promise(resolve => setTimeout(resolve, 120));
+  }
+
+  // 3. Draw perfectly horizontal arrows between adjacent steps.
+  //    All cards share UNIFORM_H (380px) so their vertical midpoints are identical.
+  //    Arrows run from right-edge centre of step[i] → left-edge centre of step[i+1]
+  //    with a small margin so arrowheads don't touch the card border.
+  await new Promise(resolve => setTimeout(resolve, 300)); // let shapes settle in TLDraw
+
+  const ARROW_MARGIN = 12; // px clearance between arrowhead/tail and card edge
+
+  for (let i = 0; i < arranged.length - 1; i++) {
+    const from = arranged[i];
+    const to   = arranged[i + 1];
+
+    // Because all cards share the same height and Y, midpoints are on the same horizontal line
+    const midY   = from.position.y + from.size.h / 2;
+    const startX = from.position.x + from.size.w + ARROW_MARGIN;
+    const endX   = to.position.x   - ARROW_MARGIN;
+    const arrowW = endX - startX;
+
+    if (arrowW <= 0) continue; // cards overlap — skip
+
+    try {
+      executeDrawingActions([{
+        type:  'create_shape',
+        shape: 'arrow',
+        props: {
+          x:              startX,
+          y:              midY,
+          w:              arrowW,
+          h:              0,          // perfectly horizontal
+          start:          { x: 0, y: 0 },
+          end:            { x: arrowW, y: 0 },
+          color:          'violet',
+          arrowheadStart: 'none',
+          arrowheadEnd:   'arrow',
+          text:           '',
+        },
+      }], editor);
+    } catch (err) {
+      console.warn(`⚠️ Path arrow ${i}→${i + 1} failed:`, err);
+    }
+  }
+
+  console.log(`✅ Analysis path created: ${renderedNodeIds.length}/${steps.length} steps rendered`);
+
+  // 4. Progressive enrichment — call /chart-insights for all chart steps concurrently.
+  //    Each insight note fills its pre-allocated inline slot; failures are silent.
+  if (chartInsightTargets.length > 0 && apiKey) {
+    console.log(`💡 Generating insights for ${chartInsightTargets.length} chart(s)...`);
+
+    const collectedInsights = []; // accumulate for the final summary note
+
+    await Promise.allSettled(
+      chartInsightTargets.map(async ({ chartId, insightPosition, insightSize, stepTitle }) => {
+        try {
+          const userCtx = context.currentQuery
+            ? `Overall question: ${context.currentQuery}\n\nThis chart: ${stepTitle}`
+            : stepTitle;
+
+          const res = await fetch(`${API}/chart-insights`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chart_id:     chartId,
+              api_key:      apiKey,
+              model:        model || 'gemini-2.5-flash',
+              gemma_model:  gemmaModel || undefined,
+              user_context: userCtx,
+            }),
+          });
+          if (!res.ok) return;
+          const result = await res.json();
+          if (!result.success) return;
+
+          if (updateTokenUsage && result.token_usage) updateTokenUsage(result.token_usage);
+
+          const insightText = (result.context_insights || result.generic_insights || result.insight || '').trim();
+          if (!insightText) return;
+
+          // Place insight note at the pre-allocated inline slot position
+          createInsightAction(
+            {
+              type:   'create_insight',
+              text:   `**${stepTitle} Insights**\n\n${insightText}`,
+              width:  insightSize.w,
+              height: insightSize.h,
+            },
+            {
+              ...context,
+              getViewportCenter: () => insightPosition,
+            }
+          );
+          console.log(`💡 Insight placed for chart ${chartId} at (${insightPosition.x}, ${insightPosition.y})`);
+
+          // Collect first meaningful bullet for the summary
+          const firstBullet = insightText.split('\n').find(l => l.trim()) || insightText.substring(0, 140);
+          collectedInsights.push({ title: stepTitle, text: firstBullet });
+
+        } catch (err) {
+          console.warn(`⚠️ Insight generation failed for chart ${chartId}:`, err.message);
+        }
+      })
+    );
+
+    // 5. Summary note — placed at the pre-allocated summary_slot after all insights are collected
+    if (collectedInsights.length > 0 && summarySlotItem) {
+      const summaryLines = collectedInsights
+        .map(({ title, text }) => `• **${title}**: ${text.replace(/^[•\-\*]\s*/, '')}`)
+        .join('\n');
+      const queryLabel = context.currentQuery
+        ? `_"${context.currentQuery.substring(0, 100)}"_\n\n`
+        : '';
+      const summaryText = `**Analysis Summary**\n${queryLabel}${summaryLines}`;
+
+      createInsightAction(
+        {
+          type:   'create_insight',
+          text:   summaryText,
+          width:  summarySlotItem.size.w,
+          height: summarySlotItem.size.h,
+        },
+        {
+          ...context,
+          getViewportCenter: () => summarySlotItem.position,
+        }
+      );
+      console.log(`📋 Summary note placed at (${summarySlotItem.position.x}, ${summarySlotItem.position.y})`);
+    }
+  }
+
+  return {
+    created:      true,
+    stepsCreated: renderedNodeIds.length,
+    narrative,
+  };
+}
+
+/**
  * Generate success message for action result
  */
 function getSuccessMessage(action, result) {
@@ -1621,6 +2019,8 @@ function getSuccessMessage(action, result) {
       return `✅ Organized ${result.count} elements using ${result.strategy} layout`;
     case ACTION_TYPES.SEMANTIC_GROUPING:
       return `✅ Created ${result.groupCount} semantic groups`;
+    case ACTION_TYPES.CREATE_ANALYSIS_PATH:
+      return `✅ Analysis path: ${result.stepsCreated} steps rendered — "${result.narrative?.substring(0, 60) || ''}"`;
     case ACTION_TYPES.CREATE_SHAPE:
       return result.count > 0 ? `✅ Created ${result.shapeType}` : `⚠️ Failed to create ${result.shapeType}`;
     case ACTION_TYPES.CREATE_ARROW:

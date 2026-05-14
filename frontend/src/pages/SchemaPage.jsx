@@ -5,8 +5,23 @@ import { useDatasets } from '../contexts/DatasetContext';
 import { useConfig } from '../contexts/ConfigContext';
 import { useAuth } from '../contexts/AuthContext';
 import DataWorkflowPanel from '../components/ui/DataWorkflowPanel';
+import { fetchPreviewTable } from '../utils/fetchPreviewTable';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+
+function semanticSourceKeyFromName(name) {
+  if (!name) return '';
+  const normalized = String(name)
+    .trim()
+    .toLowerCase()
+    .replace(/\\/g, '/')
+    .split('/')
+    .pop()
+    .replace(/\.(csv|xlsx?)$/i, '')
+    .replace(/[\s_-]+/g, ' ')
+    .trim();
+  return normalized ? `source:${normalized}` : '';
+}
 
 export default function SchemaPage() {
   const { user } = useAuth();
@@ -15,12 +30,13 @@ export default function SchemaPage() {
     datasets,
     setDatasets,
     setActiveDatasetId,
+    updateDataset,
     pendingRelationships,
     setPendingRelationships,
     confirmedRelationships,
     setConfirmedRelationships,
   } = useDatasets();
-  const { apiKey, selectedModel, updateTokenUsage } = useConfig();
+  const { apiKey, selectedModel, gemmaModel, updateTokenUsage } = useConfig();
 
   // Local workflow state (no longer needs to live in AppWrapper)
   const [workflowStep, setWorkflowStep] = useState(1);
@@ -95,6 +111,26 @@ export default function SchemaPage() {
       try {
         const schemaName = nonMergedDatasets.map(d => d.filename?.replace(/\.csv$/i, '')).join(' + ') || 'Untitled Schema';
         const totalRecords = nonMergedDatasets.reduce((sum, d) => sum + (d.rows || 0), 0);
+        const source_previews = {};
+        for (const d of nonMergedDatasets) {
+          const fn = d.filename;
+          if (!fn) continue;
+          const { preview_table, preview_truncated } = await fetchPreviewTable(
+            d.id,
+            d.dimensions,
+            d.measures
+          );
+          if (preview_table?.length) {
+            source_previews[fn] = {
+              preview_table,
+              semantic_source_key: semanticSourceKeyFromName(fn),
+              dimensions: d.dimensions || [],
+              measures: d.measures || [],
+              rows: d.rows ?? 0,
+              ...(preview_truncated ? { preview_truncated: true } : {}),
+            };
+          }
+        }
         const res = await fetch(`${API}/schemas`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -105,6 +141,7 @@ export default function SchemaPage() {
             record_count: totalRecords,
             relationships: acceptedRelationships || confirmedRelationships,
             merged_dataset_id: null,
+            ...(Object.keys(source_previews).length > 0 ? { source_previews } : {}),
           }),
         });
         if (!res.ok) {
@@ -250,11 +287,13 @@ export default function SchemaPage() {
             setConfirmedRelationships={setConfirmedRelationships}
             apiKey={apiKey}
             selectedModel={selectedModel}
+            gemmaModel={gemmaModel}
             updateTokenUsage={updateTokenUsage}
             onMergedDatasetCreated={handleMergedDatasetCreated}
             onClose={handleClose}
             setActiveDatasetId={setActiveDatasetId}
             showToast={showToast}
+            onDatasetMetaUpdated={(datasetId, patch) => updateDataset(datasetId, patch)}
           />
         </div>
       )}

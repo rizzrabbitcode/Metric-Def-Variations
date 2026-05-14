@@ -69,7 +69,7 @@ export function AgentChatPanel({
   onTokenUsage,
   canvasContext
 }) {
-  const { selectedModel } = useConfig();
+  const { selectedModel, gemmaModel } = useConfig();
 
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -115,7 +115,7 @@ export function AgentChatPanel({
   // Clear conversation handler for current mode only
   const handleClearConversation = () => {
     if (currentMessages.length > 0) {
-      const modeLabel = mode === 'canvas' ? 'Canvas' : mode === 'ask' ? 'Ask' : 'Draw';
+      const modeLabel = mode === 'canvas' ? 'Create' : mode === 'ask' ? 'Ask' : 'Draw';
       const confirmed = window.confirm(`Clear all ${modeLabel} mode conversation? This cannot be undone.`);
       if (confirmed) {
         setCurrentMessages([]);
@@ -311,6 +311,7 @@ export function AgentChatPanel({
           dataset_id: datasetId,
           api_key: apiKey,
           model: selectedModel,
+          gemma_model: gemmaModel || undefined,
           mode: mode,
           analysis_type: analysisType,
           session_id: sessionIdRef.current,
@@ -494,7 +495,7 @@ export function AgentChatPanel({
                   : 'text-gray-600 hover:bg-gray-100'
               }`}
             >
-              Canvas
+              Create
             </button>
             <button
               onClick={() => setMode('ask')}
@@ -523,7 +524,7 @@ export function AgentChatPanel({
             <button
               onClick={handleClearConversation}
               className="p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-              title={`Clear ${mode === 'canvas' ? 'Canvas' : mode === 'ask' ? 'Ask' : 'Draw'} conversation`}
+              title={`Clear ${mode === 'canvas' ? 'Create' : mode === 'ask' ? 'Ask' : 'Draw'} conversation`}
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -538,7 +539,7 @@ export function AgentChatPanel({
             {mode === 'canvas' ? (
               <>
                 <p className="text-2xl mb-2">📊</p>
-                <p className="text-base font-semibold mb-2">Canvas Mode</p>
+                <p className="text-base font-semibold mb-2">Create</p>
                 <p className="text-sm">Create charts, insights, and tables</p>
                 <div className="mt-6 text-left max-w-md mx-auto space-y-2 text-xs">
                   <p className="font-medium text-gray-700">Try asking:</p>

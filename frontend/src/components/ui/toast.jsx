@@ -52,7 +52,7 @@ export function Toast({
   return (
     <div 
       className={cn(
-        "fixed z-[9999] top-4 left-1/2 -translate-x-1/2 transition-all duration-200",
+        "fixed z-[9999] top-16 left-1/2 -translate-x-1/2 transition-all duration-200 px-3",
         isExiting ? "opacity-0 -translate-y-2" : "opacity-100 translate-y-0"
       )}
       style={{
@@ -61,7 +61,7 @@ export function Toast({
     >
       <div 
         className={cn(
-          "flex items-center gap-3 px-5 py-3 rounded-full shadow-lg",
+          "flex items-start gap-3 px-4 py-3 rounded-2xl shadow-lg max-w-[min(92vw,900px)]",
           backgrounds[type]
         )}
       >
@@ -69,7 +69,7 @@ export function Toast({
         <Info className="w-5 h-5 text-white flex-shrink-0" />
         
         {/* Message */}
-        <p className="text-white text-sm font-medium whitespace-nowrap">
+        <p className="text-white text-sm font-medium leading-snug break-words">
           {message}
         </p>
         

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AlertCircle, RefreshCw, Check, Save, ChevronDown, ChevronUp } from 'lucide-react';
+import ColumnTypeSelect from '../dataset/ColumnTypeSelect';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
 
@@ -29,7 +30,7 @@ function StatChip({ label, color = 'gray' }) {
   );
 }
 
-function NotInSessionWarning({ onReCreate }) {
+function NotInSessionWarning({ onReCreate, isLegacyNoPreview }) {
   return (
     <div
       style={{
@@ -44,11 +45,12 @@ function NotInSessionWarning({ onReCreate }) {
         <AlertCircle size={15} style={{ color: '#D97706', flexShrink: 0, marginTop: 1 }} />
         <div>
           <p style={{ fontSize: 13, fontWeight: 600, color: '#92400E', marginBottom: 4 }}>
-            Data not in this session
+            {isLegacyNoPreview ? 'No saved table preview' : 'Data not in this session'}
           </p>
           <p style={{ fontSize: 12, color: '#B45309', lineHeight: 1.5 }}>
-            The dataset lives in memory and is cleared when the backend restarts.
-            Re-upload your original CSV files to view the table preview and descriptions again.
+            {isLegacyNoPreview
+              ? 'This dataset was saved before table previews were stored. Re-upload the CSV in Data Library to refresh the preview, or open a newly saved dataset.'
+              : 'The dataset lives in memory and is cleared when the backend restarts. Re-upload your original CSV files to view the table preview and descriptions again.'}
           </p>
           {onReCreate && (
             <button
@@ -65,7 +67,7 @@ function NotInSessionWarning({ onReCreate }) {
                 padding: 0,
               }}
             >
-              Re-create schema →
+              {isLegacyNoPreview ? 'Add dataset in Data Library →' : 'Re-create schema →'}
             </button>
           )}
         </div>
@@ -75,9 +77,7 @@ function NotInSessionWarning({ onReCreate }) {
 }
 
 // ─── Column description row ───────────────────────────────────────────────────
-function ColumnRow({ col, editedDesc, onChange }) {
-  const [expanded, setExpanded] = useState(false);
-
+function ColumnRow({ col, editedDesc, onDescChange, colType, originalType, onTypeChange }) {
   return (
     <div
       style={{
@@ -87,7 +87,7 @@ function ColumnRow({ col, editedDesc, onChange }) {
       }}
     >
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
-        {/* Column name + type */}
+        {/* Column name + dtype */}
         <div style={{ width: 140, flexShrink: 0 }}>
           <p
             style={{
@@ -113,7 +113,7 @@ function ColumnRow({ col, editedDesc, onChange }) {
           <input
             type="text"
             value={editedDesc ?? col.description ?? ''}
-            onChange={e => onChange(col.name, e.target.value)}
+            onChange={e => onDescChange(col.name, e.target.value)}
             placeholder="Add description…"
             style={{
               width: '100%',
@@ -150,13 +150,23 @@ function ColumnRow({ col, editedDesc, onChange }) {
             </div>
           )}
         </div>
+
+        {/* Column type dropdown */}
+        {colType !== undefined && (
+          <ColumnTypeSelect
+            value={colType}
+            original={originalType}
+            onChange={onTypeChange}
+            useInlineStyles
+          />
+        )}
       </div>
     </div>
   );
 }
 
 // ─── Table preview ────────────────────────────────────────────────────────────
-function TablePreview({ tableData, meta, loading, error, onRefresh }) {
+function TablePreview({ tableData, meta, loading, error, onRefresh, previewReCreateHref }) {
   const displayCols = tableData ? Object.keys(tableData[0] || {}).slice(0, 12) : [];
 
   return (
@@ -229,8 +239,11 @@ function TablePreview({ tableData, meta, loading, error, onRefresh }) {
         </div>
       )}
 
-      {!loading && error === 'not_in_session' && (
-        <NotInSessionWarning onReCreate={() => window.location.assign('/library/schemas/new')} />
+      {!loading && (error === 'not_in_session' || error === 'legacy_no_preview') && (
+        <NotInSessionWarning
+          isLegacyNoPreview={error === 'legacy_no_preview'}
+          onReCreate={() => window.location.assign(previewReCreateHref || '/library/schemas/new')}
+        />
       )}
 
       {!loading && !error && meta && tableData !== null && (
@@ -369,9 +382,12 @@ export default function SchemaNodeDetail({
   previewLoading,
   previewError,
   onRefreshPreview,
+  previewReCreateHref = '/library/schemas/new',
+  onLibraryAnalysisSaved,
 }) {
   const [summary, setSummary]             = useState('');
   const [editedCols, setEditedCols]       = useState({});    // { colName: newDesc }
+  const [editedTypes, setEditedTypes]     = useState({});    // { colName: "dimension"|"measure" }
   const [saving, setSaving]               = useState(false);
   const [savedAt, setSavedAt]             = useState(null);  // timestamp of last save
   const [colsExpanded, setColsExpanded]   = useState(true);
@@ -380,6 +396,7 @@ export default function SchemaNodeDetail({
   useEffect(() => {
     setSummary(analysis?.dataset_summary || '');
     setEditedCols({});
+    setEditedTypes({});
     setSavedAt(null);
   }, [node?.id, analysis]);
 
@@ -387,34 +404,90 @@ export default function SchemaNodeDetail({
     setEditedCols(prev => ({ ...prev, [colName]: value }));
   }, []);
 
-  const isDirty = summary !== (analysis?.dataset_summary || '') || Object.keys(editedCols).length > 0;
+  const handleTypeChange = useCallback((colName, type) => {
+    setEditedTypes(prev => ({ ...prev, [colName]: type }));
+  }, []);
+
+  const isDirty = (
+    summary !== (analysis?.dataset_summary || '') ||
+    Object.keys(editedCols).length > 0 ||
+    Object.keys(editedTypes).length > 0
+  );
 
   const handleSave = useCallback(async () => {
     if (!node?.id) return;
     setSaving(true);
     try {
+      const baseCols = analysis?.columns || [];
       const colDescs = {};
-      (analysis?.columns || []).forEach(c => {
+      baseCols.forEach(c => {
         colDescs[c.name] = editedCols[c.name] ?? c.description ?? '';
       });
-      await fetch(`${API}/save-dataset-metadata`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          dataset_id: node.id,
+
+      // Derive updated dimension/measure lists from tableMeta arrays + user edits.
+      const metaDims = Array.isArray(tableMeta?.dimensions) ? tableMeta.dimensions : [];
+      const updatedDims = baseCols
+        .filter(c => (editedTypes[c.name] ?? (metaDims.includes(c.name) ? 'dimension' : 'measure')) === 'dimension')
+        .map(c => c.name);
+      const updatedMsrs = baseCols
+        .filter(c => (editedTypes[c.name] ?? (metaDims.includes(c.name) ? 'dimension' : 'measure')) === 'measure')
+        .map(c => c.name);
+      const hasTypeEdits = Object.keys(editedTypes).length > 0;
+
+      if (String(node.id).endsWith('-library')) {
+        const schemaId = String(node.id).replace(/-library$/, '');
+        const getRes = await fetch(`${API}/schemas/${schemaId}`);
+        if (!getRes.ok) throw new Error('Schema not found');
+        const body = await getRes.json();
+        const rec = body.data || body;
+        const snap = { ...(rec.library_snapshot || {}) };
+        const mergedCols = baseCols.map(c => ({
+          ...c,
+          description: colDescs[c.name] ?? c.description ?? '',
+        }));
+        snap.analysis = {
+          ...(snap.analysis || {}),
+          ...(analysis || {}),
           dataset_summary: summary,
-          column_descriptions: colDescs,
-        }),
-      });
-      setSavedAt(Date.now());
-      setEditedCols({});
-      setTimeout(() => setSavedAt(null), 3000);
+          columns: mergedCols,
+        };
+        if (hasTypeEdits) {
+          snap.dimensions = updatedDims;
+          snap.measures = updatedMsrs;
+        }
+        const putRes = await fetch(`${API}/schemas/${schemaId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ library_snapshot: snap }),
+        });
+        if (!putRes.ok) throw new Error(await putRes.text());
+        onLibraryAnalysisSaved?.(snap.analysis);
+        setSavedAt(Date.now());
+        setEditedCols({});
+        setEditedTypes({});
+        setTimeout(() => setSavedAt(null), 3000);
+      } else {
+        await fetch(`${API}/save-dataset-metadata`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dataset_id: node.id,
+            dataset_summary: summary,
+            column_descriptions: colDescs,
+            ...(hasTypeEdits ? { dimensions: updatedDims, measures: updatedMsrs } : {}),
+          }),
+        });
+        setSavedAt(Date.now());
+        setEditedCols({});
+        setEditedTypes({});
+        setTimeout(() => setSavedAt(null), 3000);
+      }
     } catch (err) {
       console.error('Failed to save metadata:', err);
     } finally {
       setSaving(false);
     }
-  }, [node, summary, analysis, editedCols]);
+  }, [node, summary, analysis, editedCols, editedTypes, onLibraryAnalysisSaved]);
 
   if (!node) {
     return (
@@ -619,14 +692,22 @@ export default function SchemaNodeDetail({
 
             {colsExpanded && (
               <div>
-                {columns.map(col => (
-                  <ColumnRow
-                    key={col.name}
-                    col={col}
-                    editedDesc={editedCols[col.name]}
-                    onChange={handleColChange}
-                  />
-                ))}
+                {columns.map(col => {
+                  const metaDimsArr = Array.isArray(tableMeta?.dimensions) ? tableMeta.dimensions : [];
+                  const defaultType = metaDimsArr.includes(col.name) ? 'dimension' : 'measure';
+                  const colType = editedTypes[col.name] ?? defaultType;
+                  return (
+                    <ColumnRow
+                      key={col.name}
+                      col={col}
+                      editedDesc={editedCols[col.name]}
+                      onDescChange={handleColChange}
+                      colType={colType}
+                      originalType={defaultType}
+                      onTypeChange={(type) => handleTypeChange(col.name, type)}
+                    />
+                  );
+                })}
               </div>
             )}
           </div>
@@ -645,6 +726,7 @@ export default function SchemaNodeDetail({
             loading={previewLoading}
             error={previewError}
             onRefresh={onRefreshPreview}
+            previewReCreateHref={previewReCreateHref}
           />
         </div>
       </div>
