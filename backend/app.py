@@ -110,37 +110,63 @@ tier2_engine.check_parquet_dir()
 tier2_engine.recover_duckdb_stores()  # Rebuild DUCKDB_STORES from existing Parquet files on disk
 
 def _recover_tier1_uploads():
-    """On startup, reload Tier 1 DataFrames from DFUSE_UPLOAD_DIR if their files still exist."""
+    """On startup, reload Tier 1 DataFrames and register Tier 2 metadata from local_store."""
     store = _load_local_store()
-    recovered = 0
+    t1_recovered = 0
+    t2_recovered = 0
     for dataset_id, entry in store.get("datasets", {}).items():
-        if entry.get("storage_tier") != "pandas":
-            continue
-        file_path = entry.get("file_path", "")
-        if not file_path or not os.path.exists(file_path):
-            continue
-        if dataset_id in DATASETS:
-            continue  # already in memory
-        try:
-            ft = entry.get("file_type", "csv")
-            if ft == "csv":
-                df = pd.read_csv(file_path)
-            else:
-                df = pd.read_excel(file_path)
-            DATASETS[dataset_id] = df
-            DATASET_METADATA[dataset_id] = {
+        tier = entry.get("storage_tier", "pandas")
+
+        if tier == "pandas":
+            file_path = entry.get("file_path", "")
+            if not file_path or not os.path.exists(file_path):
+                continue
+            if dataset_id in DATASETS:
+                continue  # already in memory
+            try:
+                ft = entry.get("file_type", "csv")
+                if ft == "csv":
+                    df = pd.read_csv(file_path)
+                else:
+                    df = pd.read_excel(file_path)
+                DATASETS[dataset_id] = df
+                DATASET_METADATA[dataset_id] = {
+                    "filename": entry.get("filename", ""),
+                    "upload_timestamp": entry.get("created_at", ""),
+                    "file_type": ft,
+                    "storage_tier": "pandas",
+                }
+                if entry.get("analysis"):
+                    DATASET_METADATA[dataset_id].update(entry["analysis"])
+                t1_recovered += 1
+            except Exception as exc:
+                print(f"⚠️  Could not recover dataset {dataset_id[:8]} from disk: {exc}")
+
+        elif tier == "duckdb":
+            if dataset_id in DATASET_METADATA:
+                continue  # already registered (e.g. by recover_duckdb_stores)
+            parquet_path = entry.get("parquet_path", "")
+            if not parquet_path or not os.path.exists(parquet_path):
+                continue
+            meta = {
                 "filename": entry.get("filename", ""),
                 "upload_timestamp": entry.get("created_at", ""),
-                "file_type": ft,
-                "storage_tier": "pandas",
+                "file_type": entry.get("file_type", "csv"),
+                "storage_tier": "duckdb",
+                "parquet_path": parquet_path,
             }
             if entry.get("analysis"):
-                DATASET_METADATA[dataset_id].update(entry["analysis"])
-            recovered += 1
-        except Exception as exc:
-            print(f"⚠️  Could not recover dataset {dataset_id[:8]} from disk: {exc}")
-    if recovered:
-        print(f"♻️  Startup recovery: restored {recovered} Tier 1 dataset(s) from disk")
+                meta.update(entry["analysis"])
+            DATASET_METADATA[dataset_id] = meta
+            # Ensure DUCKDB_STORES is also populated (recover_duckdb_stores may have missed it)
+            if dataset_id not in DUCKDB_STORES:
+                DUCKDB_STORES[dataset_id] = parquet_path
+            t2_recovered += 1
+
+    if t1_recovered:
+        print(f"♻️  Startup recovery: restored {t1_recovered} Tier 1 dataset(s) from disk")
+    if t2_recovered:
+        print(f"♻️  Startup recovery: registered {t2_recovered} Tier 2 dataset(s) metadata from local store")
 
 def build_schema_context(
     dataset_ids: List[str],
@@ -252,11 +278,17 @@ _recover_tier1_uploads()
 
 
 def _is_supabase_table_error(e: Exception) -> bool:
-    """Return True if the exception is a Supabase/PostgreSQL 'table not found', schema cache, or RLS error."""
+    """Return True if the exception should fall back to local store.
+    Covers table-not-found, schema/RLS errors, and network/connectivity failures."""
     msg = str(e).lower()
     return any(k in msg for k in (
+        # Table / schema / RLS errors
         "does not exist", "42p01", "pgrst205", "schema cache",
-        "could not find the table", "relation", "permission denied", "rls"
+        "could not find the table", "relation", "permission denied", "rls",
+        # Network / DNS / connectivity errors
+        "nodename nor servname", "errno 8", "connection refused",
+        "connection reset", "timed out", "timeout", "network", "socket",
+        "ssl", "certificate", "name or service not known", "temporary failure",
     ))
 
 
