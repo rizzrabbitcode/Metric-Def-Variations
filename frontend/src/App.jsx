@@ -2773,6 +2773,29 @@ function generateThumbnailSvg(nodes) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${TARGET_W}" height="${TARGET_H}" viewBox="0 0 ${TARGET_W} ${TARGET_H}" style="background:#F8FAFC;">${rects}</svg>`;
 }
 
+/**
+ * Strips bulky row-level data from canvas nodes before persisting.
+ * - table nodes: dropped entirely (full rows unnecessary, source CSV is on disk)
+ * - manual chart nodes (not agent-created): dropped entirely (easily recreatable)
+ * - agent chart nodes: kept, but data.table (raw rows) and data.statistics removed
+ * - textbox / kpi nodes: kept as-is (text only, tiny)
+ */
+function stripCanvasStateForSave(nodes, edges) {
+  const stripped = nodes
+    .filter(n => n.type !== 'table')
+    .filter(n =>
+      n.type !== 'chart' ||
+      n.data?.createdBy === 'agent' ||
+      n.data?.ai_generated === true
+    )
+    .map(n => {
+      if (n.type !== 'chart') return n;
+      const { table: _rows, statistics: _stats, ...safeData } = n.data || {};
+      return { ...n, data: safeData };
+    });
+  return { nodes: stripped, edges };
+}
+
 function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   const navigate = useNavigate();
   // Global filter context for click-through filtering
@@ -3135,11 +3158,12 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
   // Share button state
   const [shareState, setShareState] = useState({ loading: false, copied: false, url: null });
 
-  // Canvas persistence: name + auto-save
+  // Canvas persistence: name + on-demand save
   const [canvasName, setCanvasName] = useState(canvasMeta?.name || 'Untitled Canvas');
   const [canvasNameEditing, setCanvasNameEditing] = useState(false);
   const canvasNameRef = useRef(null);
-  const autoSaveTimerRef = useRef(null);
+  const [isDirty, setIsDirty] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   
   // Toast notification state
   const [toast, setToast] = useState({
@@ -3164,50 +3188,64 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
 
   // Note: isConfigLocked initialization is handled by ConfigContext on mount
 
-  // Auto-save canvas to Supabase whenever nodes change (2s debounce).
-  // Falls back to localStorage if Supabase tables aren't set up yet.
+  // Auto-save removed — canvas is now saved on demand via the Save button.
+
+  // Mark canvas as dirty whenever nodes change so the Save button reflects unsaved state.
   useEffect(() => {
-    if (!canvasId || nodes.length === 0) return;
-    if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
-    autoSaveTimerRef.current = setTimeout(async () => {
-      try {
-        const canvasState = { nodes, edges };
-        const thumbnailSvg = generateThumbnailSvg(nodes);
-        const res = await fetch(`${API}/canvases/${canvasId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            canvas_state: canvasState,
-            node_count: nodes.length,
-            thumbnail_svg: thumbnailSvg,
-          }),
-        });
-        if (!res.ok) {
-          // Supabase table missing — persist to localStorage as fallback
-          const LOCAL_KEY = 'dfuse_canvases';
-          const userId = user?.id;
-          if (userId) {
-            try {
-              const raw = localStorage.getItem(`${LOCAL_KEY}_${userId}`);
-              const all = raw ? JSON.parse(raw) : [];
-              const updated = all.map(c => c.id === canvasId
-                ? { ...c, canvas_state: canvasState, node_count: nodes.length, thumbnail_svg: thumbnailSvg, updated_at: new Date().toISOString() }
-                : c
-              );
-              if (!updated.some(c => c.id === canvasId)) {
-                updated.unshift({ id: canvasId, user_id: userId, name: canvasName, canvas_state: canvasState, node_count: nodes.length, thumbnail_svg: thumbnailSvg, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), _local: true });
-              }
-              localStorage.setItem(`${LOCAL_KEY}_${userId}`, JSON.stringify(updated));
-            } catch (_) {}
+    if (canvasId && nodes.length > 0) setIsDirty(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nodes]);
+
+  // On-demand save: strips bulky row data before persisting to keep local_store.json lean.
+  const handleSaveCanvas = useCallback(async () => {
+    if (!canvasId || isSaving) return;
+    setIsSaving(true);
+    try {
+      const canvasState = stripCanvasStateForSave(nodes, edges);
+      const thumbnailSvg = generateThumbnailSvg(nodes);
+      const res = await fetch(`${API}/canvases/${canvasId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          canvas_state: canvasState,
+          node_count: nodes.length,
+          thumbnail_svg: thumbnailSvg,
+        }),
+      });
+      if (res.ok) {
+        setIsDirty(false);
+        showToast('Canvas saved', 'success');
+      } else {
+        // Supabase table missing — fall back to localStorage with stripped state
+        const LOCAL_KEY = 'dfuse_canvases';
+        const userId = user?.id;
+        if (userId) {
+          try {
+            const raw = localStorage.getItem(`${LOCAL_KEY}_${userId}`);
+            const all = raw ? JSON.parse(raw) : [];
+            const updated = all.map(c => c.id === canvasId
+              ? { ...c, canvas_state: canvasState, node_count: nodes.length, thumbnail_svg: thumbnailSvg, updated_at: new Date().toISOString() }
+              : c
+            );
+            if (!updated.some(c => c.id === canvasId)) {
+              updated.unshift({ id: canvasId, user_id: userId, name: canvasName, canvas_state: canvasState, node_count: nodes.length, thumbnail_svg: thumbnailSvg, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), _local: true });
+            }
+            localStorage.setItem(`${LOCAL_KEY}_${userId}`, JSON.stringify(updated));
+            setIsDirty(false);
+            showToast('Canvas saved locally', 'success');
+          } catch (_) {
+            showToast('Save failed', 'error');
           }
         }
-      } catch (err) {
-        console.warn('Auto-save failed:', err);
       }
-    }, 2000);
-    return () => { if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current); };
+    } catch (err) {
+      console.warn('Save failed:', err);
+      showToast('Save failed', 'error');
+    } finally {
+      setIsSaving(false);
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodes, canvasId]);
+  }, [canvasId, nodes, edges, canvasName, user?.id, isSaving]);
 
   // Track the previous global filter dimension to know what to clear
   const prevGlobalFilterRef = useRef(null);
@@ -7244,6 +7282,38 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
           )}
 
           <div className="flex-1" />
+
+          {/* Save button — on-demand canvas persistence */}
+          {canvasId && (
+            <button
+              onClick={handleSaveCanvas}
+              disabled={isSaving || !isDirty}
+              className="flex items-center gap-1.5 text-sm font-medium transition-all hover:opacity-70 mr-3"
+              style={{
+                color: isSaving ? '#6B7280' : isDirty ? '#2563EB' : '#9CA3AF',
+                opacity: isSaving ? 0.6 : 1,
+                cursor: (!isDirty && !isSaving) ? 'default' : 'pointer',
+              }}
+              title={isDirty ? 'Save canvas' : 'No unsaved changes'}
+            >
+              {isSaving ? (
+                <>
+                  <svg className="animate-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10" strokeOpacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10" /></svg>
+                  Saving…
+                </>
+              ) : isDirty ? (
+                <>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                  Save
+                </>
+              ) : (
+                <>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                  Saved
+                </>
+              )}
+            </button>
+          )}
 
           {/* Share button — ghost style */}
           <button

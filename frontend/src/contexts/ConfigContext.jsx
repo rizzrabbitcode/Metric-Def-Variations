@@ -47,6 +47,8 @@ export function ConfigProvider({ children }) {
     const inputCost = ((newUsage.inputTokens || 0) / 1000) * inputCostPer1K;
     const outputCost = ((newUsage.outputTokens || 0) / 1000) * outputCostPer1K;
     const totalNewTokens = (newUsage.inputTokens || 0) + (newUsage.outputTokens || 0);
+
+    // Accumulate session-level totals from the request aggregate.
     setTokenUsage(prev => ({
       inputTokens: prev.inputTokens + (newUsage.inputTokens || 0),
       outputTokens: prev.outputTokens + (newUsage.outputTokens || 0),
@@ -56,18 +58,35 @@ export function ConfigProvider({ children }) {
       cachedTokens: prev.cachedTokens + (newUsage.cachedTokens || 0),
       thoughtsTokens: prev.thoughtsTokens + (newUsage.thoughtsTokens || 0),
     }));
+
+    // Build per-sub-call log entries when the backend sends a call_log array
+    // (from formulator.get_accumulated_usage()), otherwise fall back to a
+    // single aggregate entry for backward compatibility with non-SSE endpoints.
     setCallLog(prev => {
-      const entry = {
-        operation: newUsage.operation || 'API Call',
-        modelUsed: newUsage.model_used || selectedModel,
-        inputTokens: newUsage.inputTokens || 0,
-        outputTokens: newUsage.outputTokens || 0,
-        cachedTokens: newUsage.cachedTokens || 0,
-        thoughtsTokens: newUsage.thoughtsTokens || 0,
-        timestamp: Date.now(),
-      };
-      const updated = [entry, ...prev];
-      return updated.slice(0, CALL_LOG_MAX);
+      let newEntries;
+      if (Array.isArray(newUsage.call_log) && newUsage.call_log.length > 0) {
+        newEntries = newUsage.call_log.map(sub => ({
+          operation: sub.operation || 'API Call',
+          modelUsed: sub.model_used || selectedModel,
+          inputTokens: sub.inputTokens || 0,
+          outputTokens: sub.outputTokens || 0,
+          cachedTokens: sub.cachedTokens || 0,
+          thoughtsTokens: sub.thoughtsTokens || 0,
+          timestamp: sub.timestamp ? sub.timestamp * 1000 : Date.now(),
+        }));
+      } else {
+        newEntries = [{
+          operation: newUsage.operation || 'API Call',
+          modelUsed: newUsage.model_used || selectedModel,
+          inputTokens: newUsage.inputTokens || 0,
+          outputTokens: newUsage.outputTokens || 0,
+          cachedTokens: newUsage.cachedTokens || 0,
+          thoughtsTokens: newUsage.thoughtsTokens || 0,
+          timestamp: Date.now(),
+        }];
+      }
+      // Prepend newest entries (most recent first), cap total at CALL_LOG_MAX.
+      return [...newEntries, ...prev].slice(0, CALL_LOG_MAX);
     });
   }, [selectedModel]);
 

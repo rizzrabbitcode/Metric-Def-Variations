@@ -189,11 +189,16 @@ async function createSmartChartAction(action, context) {
 
   console.log(`✦ createSmartChartAction: "${action.user_request}"`);
 
+  // Prefer dataset_id from the planned action (planner now sets it), then fall
+  // back to the context-level datasetId (the dataset the user is viewing).
+  const resolvedDatasetId = action.dataset_id || context.datasetId || undefined;
+
   const response = await fetch(`${API}/smart-chart`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       user_request: action.user_request,
+      dataset_id: resolvedDatasetId,
       api_key: apiKey,
       model: model || 'gemini-2.5-flash',
       gemma_model: gemmaModel || undefined,
@@ -295,11 +300,13 @@ async function createChartAction(action, context) {
   } = context;
 
   // Step 1: Create base chart — pass all AI-supplied data parameters
+  // action.dataset_id takes priority (set by Tier 2 backend paths to pin to the Parquet dataset)
+  const effectiveDatasetId = action.dataset_id || datasetId;
   const response = await fetch(`${API}/charts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      dataset_id: datasetId,
+      dataset_id: effectiveDatasetId,
       dimensions: action.dimensions,
       measures: action.measures,
       top_k: action.top_k || undefined,

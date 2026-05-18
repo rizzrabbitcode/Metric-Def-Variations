@@ -13,12 +13,28 @@ import ast
 import operator
 import json
 import os
+import shutil
 import asyncio
 import requests
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from gemini_llm import GeminiDataFormulator, build_merged_dataset, find_primary_dataset
 from supabase import create_client, Client
+import idp_connector
+import tier2_engine
+from tier2_engine import (
+    DUCKDB_STORES,
+    TIER1_MAX_BYTES,
+    convert_csv_to_parquet,
+    dataframe_to_parquet,
+    get_parquet_schema,
+    validate_sql,
+    execute_duckdb_query,
+    discover_db_tables,
+    import_from_db,
+    create_db_session,
+    get_db_session,
+)
 
 # Load environment variables from .env file (for local development)
 load_dotenv()
@@ -79,6 +95,52 @@ CONVERSATION_STORE: Dict[str, List[Dict[str, Any]]] = {}  # session_id -> list o
 CONVERSATION_MAX_TURNS = 10  # Keep last N turns in context (keeps token count bounded)
 DATASET_RELATIONSHIPS: List[Dict[str, Any]] = []  # Cross-dataset relationship links
 MERGED_DATASETS: Dict[str, Dict[str, Any]] = {}   # merged_id -> {primary_id, source_names, ...}
+
+# -----------------------
+# Upload persistence directory (Tier 1 files saved here for session recovery)
+# -----------------------
+DFUSE_UPLOAD_DIR = os.environ.get(
+    "DFUSE_UPLOAD_DIR",
+    os.path.join(os.path.dirname(__file__), "dfuse_uploads"),
+)
+os.makedirs(DFUSE_UPLOAD_DIR, exist_ok=True)
+
+# Run Tier 2 startup checks
+tier2_engine.check_parquet_dir()
+tier2_engine.recover_duckdb_stores()  # Rebuild DUCKDB_STORES from existing Parquet files on disk
+
+def _recover_tier1_uploads():
+    """On startup, reload Tier 1 DataFrames from DFUSE_UPLOAD_DIR if their files still exist."""
+    store = _load_local_store()
+    recovered = 0
+    for dataset_id, entry in store.get("datasets", {}).items():
+        if entry.get("storage_tier") != "pandas":
+            continue
+        file_path = entry.get("file_path", "")
+        if not file_path or not os.path.exists(file_path):
+            continue
+        if dataset_id in DATASETS:
+            continue  # already in memory
+        try:
+            ft = entry.get("file_type", "csv")
+            if ft == "csv":
+                df = pd.read_csv(file_path)
+            else:
+                df = pd.read_excel(file_path)
+            DATASETS[dataset_id] = df
+            DATASET_METADATA[dataset_id] = {
+                "filename": entry.get("filename", ""),
+                "upload_timestamp": entry.get("created_at", ""),
+                "file_type": ft,
+                "storage_tier": "pandas",
+            }
+            if entry.get("analysis"):
+                DATASET_METADATA[dataset_id].update(entry["analysis"])
+            recovered += 1
+        except Exception as exc:
+            print(f"⚠️  Could not recover dataset {dataset_id[:8]} from disk: {exc}")
+    if recovered:
+        print(f"♻️  Startup recovery: restored {recovered} Tier 1 dataset(s) from disk")
 
 def build_schema_context(
     dataset_ids: List[str],
@@ -170,10 +232,13 @@ def _load_local_store() -> dict:
     try:
         if os.path.exists(_LOCAL_STORE_PATH):
             with open(_LOCAL_STORE_PATH, "r") as f:
-                return json.load(f)
+                data = json.load(f)
+                # Ensure the datasets section exists for older store files
+                data.setdefault("datasets", {})
+                return data
     except Exception:
         pass
-    return {"canvases": {}, "schemas": {}}
+    return {"canvases": {}, "schemas": {}, "datasets": {}}
 
 def _save_local_store(store: dict):
     try:
@@ -183,6 +248,7 @@ def _save_local_store(store: dict):
         print(f"⚠️  Could not save local store: {e}")
 
 _local_store = _load_local_store()
+_recover_tier1_uploads()
 
 
 def _is_supabase_table_error(e: Exception) -> bool:
@@ -530,6 +596,35 @@ async def get_canvas(canvas_id: str):
         raise HTTPException(status_code=404, detail="Canvas not found")
     return {"success": True, "data": record}
 
+
+def _strip_canvas_state(canvas_state: dict) -> dict:
+    """
+    Backend-side defense: strip bulky row-level data from canvas_state before
+    writing to local_store.json.  Mirrors the frontend stripCanvasStateForSave().
+    - table nodes: dropped entirely
+    - manual chart nodes (not agent-created): dropped entirely
+    - agent chart nodes: data.table and data.statistics removed
+    """
+    if not canvas_state or not isinstance(canvas_state, dict):
+        return canvas_state
+    nodes = canvas_state.get("nodes", [])
+    stripped = []
+    for node in nodes:
+        ntype = node.get("type")
+        if ntype == "table":
+            continue
+        if ntype == "chart":
+            data = node.get("data") or {}
+            if data.get("createdBy") != "agent" and not data.get("ai_generated"):
+                continue
+            # Keep agent charts but remove raw row data
+            safe_data = {k: v for k, v in data.items() if k not in ("table", "statistics")}
+            stripped.append({**node, "data": safe_data})
+        else:
+            stripped.append(node)
+    return {**canvas_state, "nodes": stripped}
+
+
 @app.put("/canvases/{canvas_id}")
 async def update_canvas(canvas_id: str, req: CanvasUpdateRequest):
     """Update canvas name, state, node count, or thumbnail. Falls back to local JSON store."""
@@ -541,7 +636,7 @@ async def update_canvas(canvas_id: str, req: CanvasUpdateRequest):
             if req.name is not None:
                 updates["name"] = req.name
             if req.canvas_state is not None:
-                updates["canvas_state"] = req.canvas_state
+                updates["canvas_state"] = _strip_canvas_state(req.canvas_state)
             if req.node_count is not None:
                 updates["node_count"] = req.node_count
             if req.thumbnail_svg is not None:
@@ -563,7 +658,7 @@ async def update_canvas(canvas_id: str, req: CanvasUpdateRequest):
     if req.name is not None:
         record["name"] = req.name
     if req.canvas_state is not None:
-        record["canvas_state"] = req.canvas_state
+        record["canvas_state"] = _strip_canvas_state(req.canvas_state)
     if req.node_count is not None:
         record["node_count"] = req.node_count
     if req.thumbnail_svg is not None:
@@ -571,6 +666,117 @@ async def update_canvas(canvas_id: str, req: CanvasUpdateRequest):
     record["updated_at"] = now
     _save_local_store(_local_store)
     return {"success": True, "data": record}
+
+
+@app.delete("/canvases/cleanup")
+async def cleanup_canvases(
+    user_id: str,
+    older_than_days: int = 30,
+    keep_min: int = 3,
+    dry_run: bool = True,
+):
+    """
+    Safe canvas cleanup utility.
+
+    Deletes canvases for a user that have not been updated within `older_than_days`,
+    while always retaining at least `keep_min` most-recent canvases.
+
+    Parameters
+    ----------
+    user_id        : owner whose canvases to evaluate
+    older_than_days: canvases not updated within this many days are candidates (default 30)
+    keep_min       : minimum number of most-recent canvases to keep regardless of age (default 3)
+    dry_run        : when True (default), returns the candidates without deleting — inspect first
+
+    Safe workflow
+    -------------
+    1. GET /canvases/cleanup?user_id=...&dry_run=true   ← see what would be removed
+    2. DELETE /canvases/cleanup?user_id=...&dry_run=false  ← confirm and delete
+    """
+    from datetime import timezone, timedelta
+    cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
+
+    # Gather all canvases for this user, sorted newest-first
+    all_canvases: list[dict] = []
+    use_supabase = False
+
+    if supabase:
+        try:
+            result = supabase.table("canvases")\
+                .select("id,name,updated_at,node_count")\
+                .eq("user_id", user_id)\
+                .order("updated_at", desc=True)\
+                .execute()
+            all_canvases = result.data or []
+            use_supabase = True
+        except Exception as e:
+            if not _is_supabase_table_error(e):
+                raise HTTPException(status_code=500, detail=str(e))
+            print(f"⚠️  Supabase unavailable for cleanup, falling back to local store: {e}")
+
+    if not use_supabase:
+        all_canvases = sorted(
+            [c for c in _local_store.get("canvases", {}).values() if c.get("user_id") == user_id],
+            key=lambda c: c.get("updated_at", ""),
+            reverse=True,
+        )
+
+    # The most-recent `keep_min` canvases are always protected
+    protected_ids = {c["id"] for c in all_canvases[:keep_min]}
+
+    # Candidates: outside the protected window AND older than the cutoff
+    to_delete = []
+    for canvas in all_canvases[keep_min:]:
+        updated_raw = canvas.get("updated_at", "")
+        try:
+            updated_dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+            if updated_dt.tzinfo is None:
+                updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            updated_dt = datetime.min.replace(tzinfo=timezone.utc)
+        if updated_dt < cutoff:
+            to_delete.append({
+                "id": canvas["id"],
+                "name": canvas.get("name", "Untitled"),
+                "updated_at": updated_raw,
+                "node_count": canvas.get("node_count", 0),
+            })
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "would_delete": len(to_delete),
+            "would_keep": len(all_canvases) - len(to_delete),
+            "protected_count": len(protected_ids),
+            "candidates": to_delete,
+        }
+
+    # Perform deletion
+    deleted_ids = []
+    failed_ids = []
+    for candidate in to_delete:
+        cid = candidate["id"]
+        try:
+            if use_supabase:
+                supabase.table("canvases").delete().eq("id", cid).execute()
+            else:
+                _local_store.get("canvases", {}).pop(cid, None)
+            deleted_ids.append(cid)
+        except Exception as exc:
+            print(f"⚠️  Failed to delete canvas {cid}: {exc}")
+            failed_ids.append(cid)
+
+    if not use_supabase and deleted_ids:
+        _save_local_store(_local_store)
+
+    return {
+        "dry_run": False,
+        "deleted": len(deleted_ids),
+        "failed": len(failed_ids),
+        "deleted_ids": deleted_ids,
+        "failed_ids": failed_ids,
+    }
+
 
 @app.delete("/canvases/{canvas_id}")
 async def delete_canvas(canvas_id: str):
@@ -587,6 +793,15 @@ async def delete_canvas(canvas_id: str):
     _local_store.get("canvases", {}).pop(canvas_id, None)
     _save_local_store(_local_store)
     return {"success": True}
+
+    return {
+        "dry_run": False,
+        "deleted": len(deleted_ids),
+        "failed": len(failed_ids),
+        "deleted_ids": deleted_ids,
+        "failed_ids": failed_ids,
+    }
+
 
 # -----------------------
 # Schema CRUD
@@ -779,27 +994,60 @@ async def connect_schema_to_session(schema_id: str):
             }
 
         analysis = library_snapshot.get("analysis")
+        snap_storage_tier = library_snapshot.get("storage_tier", "pandas")
+
         if isinstance(analysis, dict) and analysis:
             existing = DATASET_METADATA.get(did, {})
             merged_analysis = dict(analysis)
-            for key in ("filename", "upload_timestamp", "file_type"):
-                if key in existing:
-                    merged_analysis[key] = existing[key]
+            # Preserve runtime fields; also restore storage_tier from the snapshot
+            # so downstream endpoints can route Tier 2 queries correctly.
+            for preserve_key in ("filename", "upload_timestamp", "file_type",
+                                 "storage_tier", "parquet_path", "parquet_size_mb", "row_count"):
+                if preserve_key in existing:
+                    merged_analysis[preserve_key] = existing[preserve_key]
+            # If the snapshot explicitly marks this as duckdb, stamp it back
+            if snap_storage_tier == "duckdb" and "storage_tier" not in merged_analysis:
+                merged_analysis["storage_tier"] = "duckdb"
             DATASET_METADATA[did] = merged_analysis
 
         df = DATASETS.get(did)
+        is_tier2 = did in DUCKDB_STORES or snap_storage_tier == "duckdb"
         meta = DATASET_METADATA.get(did, {})
-        cat  = _categorize_columns(df) if df is not None else {"dimensions": [], "measures": []}
-        dims = cat["dimensions"]
-        meas = cat["measures"]
+
+        if is_tier2:
+            # Tier 2: derive dims/measures from Parquet schema metadata — no RAM load
+            schema_cols = tier2_engine.get_parquet_schema(did) or meta.get("columns", [])
+            dims = [c["name"] for c in schema_cols if c.get("col_type") == "dimension"]
+            meas = [c["name"] for c in schema_cols if c.get("col_type") == "measure"]
+            actual_rows = meta.get("row_count") or library_snapshot.get("rows") or 0
+
+            # Write schema back into DATASET_METADATA so that /agent-query and
+            # /agent-stream can read column types without relying on the AI
+            # analysis dict (which lacks the "type" key from Arrow/Parquet).
+            if schema_cols:
+                DATASET_METADATA.setdefault(did, {}).update({
+                    "columns": schema_cols,
+                    "storage_tier": "duckdb",
+                    "row_count": actual_rows,
+                    "filename": meta.get("filename") or source_fn,
+                })
+
+            print(f"✅ /schemas/{schema_id}/connect (Tier 2): {source_fn} — {actual_rows:,} rows, {len(schema_cols)} cols")
+        else:
+            cat  = _categorize_columns(df) if df is not None else {"dimensions": [], "measures": []}
+            dims = cat["dimensions"]
+            meas = cat["measures"]
+            actual_rows = len(df) if df is not None else 0
+
         source_datasets = [{
             "id": did,
             "runtime_dataset_id": did,
             "filename": meta.get("filename") or source_fn,
             "dimensions": dims,
             "measures": meas,
-            "rows": len(df) if df is not None else 0,
+            "rows": actual_rows,
             "isMerged": False,
+            "storageTier": "duckdb" if is_tier2 else "pandas",
         }]
         print(f"✅ /schemas/{schema_id}/connect: single-file library schema — {source_fn}")
         return {
@@ -1160,12 +1408,19 @@ def _parse_expression(expression: str, dataset_id: str) -> Dict[str, Any]:
         "@Revenue.Sum * 2" -> extracts Revenue field with Sum aggregation
         "@Price.Avg + @Tax.Max" -> extracts Price (Avg) and Tax (Max)
     """
-    if dataset_id not in DATASETS:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
+    if dataset_id in DUCKDB_STORES:
+        raise HTTPException(
+            status_code=422,
+            detail="Expression evaluation is not supported for large Parquet datasets (>50 MB). "
+                   "Use the agent to run SQL queries on this dataset instead.",
+        )
+
     df = DATASETS[dataset_id]
     available_measures = []
-    
+
     # Get available measures from the dataset
     for col in df.columns:
         if df[col].dtype in ['int64', 'int32', 'float64', 'float32', 'int', 'float']:
@@ -1232,11 +1487,18 @@ def _evaluate_expression(expression: str, dataset_id: str, filters: Dict[str, An
         3. Replace field references with actual values
         4. Safely evaluate the mathematical expression
     """
-    if dataset_id not in DATASETS:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
+    if dataset_id in DUCKDB_STORES:
+        raise HTTPException(
+            status_code=422,
+            detail="Expression evaluation is not supported for large Parquet datasets (>50 MB). "
+                   "Use the agent to run SQL queries on this dataset instead.",
+        )
+
     df = DATASETS[dataset_id].copy()
-    
+
     # Apply filters if provided
     if filters:
         for field, values in filters.items():
@@ -1910,38 +2172,162 @@ async def upload_dataset(file: UploadFile = File(...)):
         - rows: Total row count
     """
     try:
-        content = await file.read()
         filename = file.filename.lower()
-        
-        # Determine file type and read accordingly
-        if filename.endswith('.csv'):
-            df = pd.read_csv(io.BytesIO(content))
-        elif filename.endswith(('.xlsx', '.xls')):
-            df = pd.read_excel(io.BytesIO(content))
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported file format. Please upload CSV or XLSX files.")
+
+        # ------------------------------------------------------------------
+        # STREAMING WRITE: Buffer the incoming upload to a temp file on disk
+        # rather than holding the entire file in RAM with await file.read().
+        # This drops peak memory from ~2x file size to ~200 MB (DuckDB buffers).
+        # ------------------------------------------------------------------
+        CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB chunks
+        import tempfile as _tempfile
+        _suffix = ".xlsx" if filename.endswith(('.xlsx', '.xls')) else ".csv"
+        tmp_fd, tmp_path = _tempfile.mkstemp(suffix=_suffix, dir=tier2_engine.PARQUET_DIR)
+        os.close(tmp_fd)
+        file_size_bytes = 0
+        try:
+            with open(tmp_path, "wb") as tmp_f:
+                while True:
+                    chunk = await file.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    tmp_f.write(chunk)
+                    file_size_bytes += len(chunk)
+        except Exception as stream_err:
+            os.unlink(tmp_path)
+            raise stream_err
+
+        file_size_mb = round(file_size_bytes / (1024 * 1024), 2)
+        print(f"📥 /upload: file='{file.filename}' size={file_size_mb} MB ({file_size_bytes:,} bytes) streamed to {tmp_path}")
+
+        # ---------------------------------------------------------------
+        # TIER 2 FAST PATH: CSV > 50 MB → DuckDB Parquet conversion via
+        # file path (DuckDB streams; no second RAM copy).
+        # ---------------------------------------------------------------
+        if filename.endswith('.csv') and file_size_bytes > TIER1_MAX_BYTES:
+            print(f"   → Tier 2 path selected (CSV {file_size_mb} MB > {round(TIER1_MAX_BYTES/(1024*1024))} MB threshold)")
+            print(f"📦 Large CSV detected ({file_size_mb} MB) — routing to Tier 2 DuckDB engine")
+            dataset_id = str(uuid.uuid4())
+
+            try:
+                t2_result = convert_csv_to_parquet(dataset_id, tmp_path)
+            finally:
+                os.unlink(tmp_path)  # Always remove temp file
+
+            schema_cols = get_parquet_schema(dataset_id)
+
+            dimensions = [c["name"] for c in schema_cols if c["col_type"] == "dimension"]
+            measures   = [c["name"] for c in schema_cols if c["col_type"] == "measure"]
+
+            _t2_ts = pd.Timestamp.now().isoformat()
+            DATASET_METADATA[dataset_id] = {
+                "filename": file.filename,
+                "upload_timestamp": _t2_ts,
+                "file_type": "csv",
+                "storage_tier": "duckdb",
+                "parquet_path": t2_result["path"],
+                "parquet_size_mb": t2_result["parquet_size_mb"],
+                "columns": schema_cols,
+                "row_count": t2_result["row_count"],
+            }
+
+            # Persist upload record for session recovery on page refresh.
+            # Save columns/dimensions/measures immediately so analysis survives
+            # restarts even before the user runs the full AI analysis flow.
+            _local_store.setdefault("datasets", {})[dataset_id] = {
+                "filename": file.filename,
+                "storage_tier": "duckdb",
+                "file_type": "csv",
+                "parquet_path": t2_result["path"],
+                "created_at": _t2_ts,
+                "analysis": {
+                    "columns": schema_cols,
+                    "dimensions": dimensions,
+                    "measures": measures,
+                    "dataset_summary": "",
+                },
+            }
+            _save_local_store(_local_store)
+
+            print(f"✅ Tier 2 upload complete: {t2_result['row_count']:,} rows "
+                  f"→ {t2_result['parquet_size_mb']} MB Parquet")
+
+            return {
+                "dataset_id": dataset_id,
+                "filename": file.filename,
+                "storage_tier": "duckdb",
+                "columns": t2_result["columns"],
+                "dimensions": dimensions,
+                "measures": measures,
+                "rows": t2_result["row_count"],
+                "parquet_size_mb": t2_result["parquet_size_mb"],
+                "relationships_detected": False,
+                "pending_relationship_count": 0,
+            }
+
+        # ---------------------------------------------------------------
+        # TIER 1 PATH: small CSV / Excel → pandas
+        # ---------------------------------------------------------------
+        print(f"   → Tier 1 path selected (pandas in-memory)")
+
+        # Generate dataset ID early so we can name the persistent copy
+        dataset_id = str(uuid.uuid4())
+
+        # Save a persistent copy before reading so we can recover after refresh
+        _safe_stem = re.sub(r"[^\w.\-]", "_", file.filename)
+        _persistent_path = os.path.join(DFUSE_UPLOAD_DIR, f"{dataset_id}_{_safe_stem}")
+        shutil.copy2(tmp_path, _persistent_path)
+
+        try:
+            if filename.endswith('.csv'):
+                df = pd.read_csv(tmp_path)
+            elif filename.endswith(('.xlsx', '.xls')):
+                df = pd.read_excel(tmp_path)
+            else:
+                raise HTTPException(status_code=400, detail="Unsupported file format. Please upload CSV or XLSX files.")
+        finally:
+            os.unlink(tmp_path)  # Always clean up temp file
         
         # Validate that the file contains data
         if df.empty:
             raise HTTPException(status_code=400, detail="The uploaded file is empty.")
         
-        # Generate unique dataset ID
-        dataset_id = str(uuid.uuid4())
         DATASETS[dataset_id] = df
         
         # Store original filename for analysis
+        _t1_ts = pd.Timestamp.now().isoformat()
         dataset_metadata = {
             "filename": file.filename,
-            "upload_timestamp": pd.Timestamp.now().isoformat(),
-            "file_type": "csv" if filename.endswith('.csv') else "excel"
+            "upload_timestamp": _t1_ts,
+            "file_type": "csv" if filename.endswith('.csv') else "excel",
+            "storage_tier": "pandas",
         }
         
         if dataset_id not in DATASET_METADATA:
             DATASET_METADATA[dataset_id] = {}
         DATASET_METADATA[dataset_id].update(dataset_metadata)
-        
-        # Automatically categorize columns
+
+        # Persist upload record for session recovery on page refresh
+        _local_store.setdefault("datasets", {})[dataset_id] = {
+            "filename": file.filename,
+            "storage_tier": "pandas",
+            "file_type": "csv" if filename.endswith('.csv') else "excel",
+            "file_path": _persistent_path,
+            "created_at": _t1_ts,
+            "analysis": None,
+        }
+
+        # Categorize columns and persist immediately so analysis survives restarts
+        # even before the user runs the full AI analysis flow.
         categorized = _categorize_columns(df)
+        _local_store["datasets"][dataset_id]["analysis"] = {
+            "columns": [{"name": c, "col_type": "dimension"} for c in categorized["dimensions"]]
+                     + [{"name": c, "col_type": "measure"} for c in categorized["measures"]],
+            "dimensions": categorized["dimensions"],
+            "measures": categorized["measures"],
+            "dataset_summary": "",
+        }
+        _save_local_store(_local_store)
         
         print(f"📁 Dataset uploaded successfully:")
         print(f"   File: {file.filename}")
@@ -1973,6 +2359,7 @@ async def upload_dataset(file: UploadFile = File(...)):
         return {
             "dataset_id": dataset_id,
             "filename": file.filename,
+            "storage_tier": "pandas",
             "columns": list(df.columns),  # Keep for backward compatibility
             "dimensions": categorized["dimensions"],
             "measures": categorized["measures"],
@@ -2005,13 +2392,23 @@ async def delete_dataset(dataset_id: str):
         message: Confirmation message
         charts_removed: Number of associated charts removed
     """
-    if dataset_id not in DATASETS:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
     try:
-        # Remove dataset from memory
-        del DATASETS[dataset_id]
-        
+        # Remove Tier 2 Parquet file and mapping first
+        if dataset_id in DUCKDB_STORES:
+            parquet_path = DUCKDB_STORES.pop(dataset_id)
+            try:
+                if os.path.exists(parquet_path):
+                    os.unlink(parquet_path)
+                    print(f"🗑️  Tier 2 Parquet deleted: {parquet_path}")
+            except OSError as _e:
+                print(f"⚠️  Could not delete Parquet file {parquet_path}: {_e}")
+
+        # Remove dataset from memory (Tier 1)
+        DATASETS.pop(dataset_id, None)
+
         # Remove associated metadata
         if dataset_id in DATASET_METADATA:
             del DATASET_METADATA[dataset_id]
@@ -2042,6 +2439,16 @@ async def delete_dataset(dataset_id: str):
             DATASET_METADATA.pop(mid, None)
             del MERGED_DATASETS[mid]
 
+        # Clean up persistent upload file and local store entry
+        _ds_record = _local_store.get("datasets", {}).pop(dataset_id, None)
+        if _ds_record and _ds_record.get("file_path"):
+            try:
+                if os.path.exists(_ds_record["file_path"]):
+                    os.unlink(_ds_record["file_path"])
+            except OSError:
+                pass
+        _save_local_store(_local_store)
+
         print(f"🗑️ Dataset {dataset_id} deleted successfully")
         print(f"   Charts removed: {len(charts_to_remove)}")
         print(f"   Relationship links removed: {links_removed}")
@@ -2058,6 +2465,122 @@ async def delete_dataset(dataset_id: str):
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
 
 
+class ReloadSessionRequest(BaseModel):
+    dataset_ids: List[str]
+
+
+@app.post("/datasets/reload-session")
+async def reload_session(request: ReloadSessionRequest):
+    """
+    Session Reload Endpoint
+    Called by the frontend on page refresh to restore previously uploaded datasets
+    without requiring re-upload. Re-populates DATASETS and DATASET_METADATA from
+    the persistent copies saved to DFUSE_UPLOAD_DIR / local_store.json.
+
+    Returns per-dataset restore status and the metadata needed for the frontend
+    to reconstruct its dataset list (dimensions, measures, analysis, etc.).
+    """
+    store_datasets = _local_store.get("datasets", {})
+    results = []
+
+    for dataset_id in request.dataset_ids:
+        entry = store_datasets.get(dataset_id)
+        if not entry:
+            results.append({"dataset_id": dataset_id, "restored": False, "reason": "not found in store"})
+            continue
+
+        # Already in memory — nothing to do, just return existing metadata
+        if dataset_id in DATASETS or dataset_id in DUCKDB_STORES:
+            meta = DATASET_METADATA.get(dataset_id, {})
+            results.append({
+                "dataset_id": dataset_id,
+                "restored": True,
+                "already_loaded": True,
+                "filename": entry.get("filename", ""),
+                "storage_tier": entry.get("storage_tier", "pandas"),
+                "analysis": entry.get("analysis"),
+                "dimensions": meta.get("dimensions"),
+                "measures": meta.get("measures"),
+                "rows": len(DATASETS[dataset_id]) if dataset_id in DATASETS else meta.get("row_count"),
+            })
+            continue
+
+        tier = entry.get("storage_tier", "pandas")
+        try:
+            if tier == "pandas":
+                file_path = entry.get("file_path", "")
+                if not file_path or not os.path.exists(file_path):
+                    results.append({"dataset_id": dataset_id, "restored": False, "reason": "file not found on disk"})
+                    continue
+                ft = entry.get("file_type", "csv")
+                df = pd.read_csv(file_path) if ft == "csv" else pd.read_excel(file_path)
+                DATASETS[dataset_id] = df
+                meta = {
+                    "filename": entry.get("filename", ""),
+                    "upload_timestamp": entry.get("created_at", ""),
+                    "file_type": ft,
+                    "storage_tier": "pandas",
+                }
+                if entry.get("analysis"):
+                    meta.update(entry["analysis"])
+                DATASET_METADATA[dataset_id] = meta
+                categorized = _categorize_columns(df)
+                results.append({
+                    "dataset_id": dataset_id,
+                    "restored": True,
+                    "already_loaded": False,
+                    "filename": entry.get("filename", ""),
+                    "storage_tier": "pandas",
+                    "analysis": entry.get("analysis"),
+                    "dimensions": meta.get("dimensions") or categorized["dimensions"],
+                    "measures": meta.get("measures") or categorized["measures"],
+                    "rows": len(df),
+                })
+
+            elif tier == "duckdb":
+                parquet_path = entry.get("parquet_path", "")
+                if not parquet_path or not os.path.exists(parquet_path):
+                    results.append({"dataset_id": dataset_id, "restored": False, "reason": "parquet file not found"})
+                    continue
+                # Re-register in DUCKDB_STORES (tier2_engine already handles path → id mapping)
+                DUCKDB_STORES[dataset_id] = parquet_path
+                schema_cols = get_parquet_schema(dataset_id)
+                meta = {
+                    "filename": entry.get("filename", ""),
+                    "upload_timestamp": entry.get("created_at", ""),
+                    "file_type": entry.get("file_type", "csv"),
+                    "storage_tier": "duckdb",
+                    "parquet_path": parquet_path,
+                    "columns": schema_cols,
+                }
+                if entry.get("analysis"):
+                    meta.update(entry["analysis"])
+                DATASET_METADATA[dataset_id] = meta
+                dims = [c["name"] for c in schema_cols if c.get("col_type") == "dimension"]
+                meas = [c["name"] for c in schema_cols if c.get("col_type") == "measure"]
+                results.append({
+                    "dataset_id": dataset_id,
+                    "restored": True,
+                    "already_loaded": False,
+                    "filename": entry.get("filename", ""),
+                    "storage_tier": "duckdb",
+                    "analysis": entry.get("analysis"),
+                    "dimensions": meta.get("dimensions") or dims,
+                    "measures": meta.get("measures") or meas,
+                    "rows": meta.get("row_count"),
+                })
+            else:
+                results.append({"dataset_id": dataset_id, "restored": False, "reason": f"unknown tier: {tier}"})
+
+        except Exception as exc:
+            print(f"❌ reload-session: failed to restore {dataset_id[:8]}: {exc}")
+            results.append({"dataset_id": dataset_id, "restored": False, "reason": str(exc)})
+
+    restored_count = sum(1 for r in results if r.get("restored"))
+    print(f"♻️  reload-session: restored {restored_count}/{len(request.dataset_ids)} dataset(s)")
+    return {"results": results}
+
+
 @app.get("/datasets")
 async def list_datasets():
     """
@@ -2072,7 +2595,6 @@ async def list_datasets():
     for dataset_id, df in DATASETS.items():
         metadata = DATASET_METADATA.get(dataset_id, {})
         categorized = _categorize_columns(df)
-        
         dataset_list.append({
             "id": dataset_id,
             "filename": metadata.get("filename", "Unknown"),
@@ -2080,10 +2602,31 @@ async def list_datasets():
             "columns": len(df.columns),
             "dimensions": categorized["dimensions"],
             "measures": categorized["measures"],
+            "storage_tier": "pandas",
             "has_analysis": dataset_id in DATASET_METADATA and DATASET_METADATA[dataset_id].get("success", False),
-            "upload_timestamp": metadata.get("upload_timestamp")
+            "upload_timestamp": metadata.get("upload_timestamp"),
         })
-    
+
+    # Include Tier 2 (DuckDB/Parquet) datasets
+    for dataset_id in DUCKDB_STORES:
+        if dataset_id in DATASETS:
+            continue  # already listed above
+        metadata = DATASET_METADATA.get(dataset_id, {})
+        schema_cols = metadata.get("columns") or tier2_engine.get_parquet_schema(dataset_id)
+        dims = [c["name"] for c in schema_cols if c.get("col_type") == "dimension"]
+        meas = [c["name"] for c in schema_cols if c.get("col_type") == "measure"]
+        dataset_list.append({
+            "id": dataset_id,
+            "filename": metadata.get("filename", "Unknown"),
+            "rows": metadata.get("row_count", 0),
+            "columns": len(schema_cols),
+            "dimensions": dims,
+            "measures": meas,
+            "storage_tier": "duckdb",
+            "has_analysis": metadata.get("success", False),
+            "upload_timestamp": metadata.get("upload_timestamp"),
+        })
+
     return {"datasets": dataset_list}
 
 
@@ -2106,6 +2649,21 @@ async def get_dataset_meta(dataset_id: str):
             "rows": len(df),
             "dimensions": categorized["dimensions"],
             "measures": categorized["measures"],
+            "storage_tier": "pandas",
+        }
+
+    if dataset_id in DUCKDB_STORES:
+        metadata = DATASET_METADATA.get(dataset_id, {})
+        schema_cols = metadata.get("columns") or tier2_engine.get_parquet_schema(dataset_id)
+        dims = [c["name"] for c in schema_cols if c.get("col_type") == "dimension"]
+        meas = [c["name"] for c in schema_cols if c.get("col_type") == "measure"]
+        return {
+            "dataset_id": dataset_id,
+            "filename": metadata.get("filename", "Unknown"),
+            "rows": metadata.get("row_count", 0),
+            "dimensions": dims,
+            "measures": meas,
+            "storage_tier": "duckdb",
         }
 
     # If dataset was persisted to Supabase but not in memory, attempt DB lookup
@@ -2720,12 +3278,14 @@ def _capped_column_names(cols: List[str], cap: int = 8) -> tuple[List[str], int]
     return list(cols[:cap]), len(cols) - cap
 
 
-def _build_dataset_quality_payload(dataset_id: str) -> Dict[str, Any]:
+def _build_dataset_quality_payload(dataset_id: str, df: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
     """
     Full quality scan dict for GET /dataset-quality and POST /datasets/{id}/clean response.
     Per-column issues live on column_stats[].issues; top-level issues kept for compatibility.
+    Accepts an optional df — used when the dataset is Tier 2 (Parquet sample passed in directly).
     """
-    df = DATASETS[dataset_id]
+    if df is None:
+        df = DATASETS[dataset_id]
     issues: List[Dict[str, Any]] = []
     type_mismatch_cols: List[str] = []
     placeholder_cols: List[str] = []
@@ -2923,10 +3483,28 @@ async def dataset_quality(dataset_id: str):
     Fast quality scan using pandas only — no Gemini, responds in <200ms.
     Returns missing value warnings, type mismatches, duplicate counts, per-column stats,
     quality_score, and fix_categories for the reference UI.
+    Tier 2 (Parquet) datasets are sampled at up to 100k rows for quality scoring.
     """
-    if dataset_id not in DATASETS:
-        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
-    return _build_dataset_quality_payload(dataset_id)
+    if dataset_id in DATASETS:
+        return _build_dataset_quality_payload(dataset_id)
+
+    if dataset_id in DUCKDB_STORES:
+        print(f"📊 dataset-quality: Tier 2 dataset {dataset_id[:8]} — sampling 100k rows (random) from Parquet")
+        import duckdb as _duckdb
+        parquet_path = DUCKDB_STORES[dataset_id]
+        sample_df = _duckdb.connect().execute(
+            f"SELECT * FROM read_parquet('{parquet_path}') USING SAMPLE 100000 ROWS"
+        ).df()
+        total_rows = _duckdb.connect().execute(
+            f"SELECT COUNT(*) FROM read_parquet('{parquet_path}')"
+        ).fetchone()[0]
+        payload = _build_dataset_quality_payload(dataset_id, df=sample_df)
+        payload["rows"] = total_rows
+        payload["sampled"] = True
+        payload["sample_size"] = len(sample_df)
+        return payload
+
+    raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
 
 
 @app.post("/datasets/{dataset_id}/clean")
@@ -2934,9 +3512,34 @@ async def clean_dataset(dataset_id: str, req: DatasetCleanRequest):
     """
     Apply selected in-memory fixes (placeholders, numeric coercion, optional dedupe).
     Updates DATASETS and refreshes categorization metadata keys used by the app.
+    Tier 2 (Parquet) datasets: fixes are not applied to the Parquet file directly;
+    returns current quality stats based on a 100k-row sample instead.
     """
-    if dataset_id not in DATASETS:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail=f"Dataset '{dataset_id}' not found")
+
+    if dataset_id in DUCKDB_STORES:
+        print(f"🧹 clean_dataset: Tier 2 dataset {dataset_id[:8]} — returning sample-based quality (no in-place fix on Parquet)")
+        import duckdb as _duckdb
+        parquet_path = DUCKDB_STORES[dataset_id]
+        sample_df = _duckdb.connect().execute(
+            f"SELECT * FROM read_parquet('{parquet_path}') USING SAMPLE 100000 ROWS"
+        ).df()
+        total_rows = _duckdb.connect().execute(
+            f"SELECT COUNT(*) FROM read_parquet('{parquet_path}')"
+        ).fetchone()[0]
+        meta = DATASET_METADATA.get(dataset_id, {})
+        quality = _build_dataset_quality_payload(dataset_id, df=sample_df)
+        quality["rows"] = total_rows
+        return {
+            "success": True,
+            "dataset_id": dataset_id,
+            "rows": total_rows,
+            "dimensions": meta.get("columns", []),
+            "measures": [],
+            "quality": quality,
+            "applied": {"note": "In-place cleaning not supported for large Parquet datasets"},
+        }
 
     df = DATASETS[dataset_id].copy()
     applied: Dict[str, Any] = {"fixes": list(req.fixes or []), "coerced_columns": []}
@@ -2986,6 +3589,14 @@ async def join_preview(request: JoinPreviewRequest):
     Uses the same BFS merge logic as /relationships/confirm.
     """
     if request.primary_dataset_id not in DATASETS:
+        if request.primary_dataset_id in DUCKDB_STORES:
+            return {
+                "success": False,
+                "rows": [],
+                "columns": [],
+                "description": "Join preview is not supported for large Parquet datasets (>50 MB). "
+                               "Use the agent to run SQL joins on this dataset instead.",
+            }
         return {"success": False, "rows": [], "columns": [], "description": "Primary dataset not found"}
 
     merged_df, desc = build_merged_dataset(
@@ -3498,9 +4109,9 @@ async def create_chart(spec: ChartCreate):
         4. Generates auto-title if not provided
         5. Stores chart in CHARTS registry
     """
-    if spec.dataset_id not in DATASETS:
+    if spec.dataset_id not in DATASETS and spec.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
     # Debug logging
     print(
         f"📊 /charts endpoint received: dimensions={spec.dimensions}, measures={spec.measures}, "
@@ -3509,7 +4120,7 @@ async def create_chart(spec: ChartCreate):
     )
     if spec.table is not None:
         print(f"   Table has {len(spec.table)} rows")
-    
+
     # Use pre-computed table if provided (for synthetic dimensions like 'bin')
     measures_for_title: List[str] = list(spec.measures)
     if spec.table is not None:
@@ -3517,23 +4128,91 @@ async def create_chart(spec: ChartCreate):
         table_clean = pd.DataFrame(spec.table)
         if not measures_for_title and spec.agg == "count":
             measures_for_title = ["count"]
+
+    elif spec.dataset_id in DUCKDB_STORES:
+        # ── TIER 2: aggregate via DuckDB SQL — no RAM load ─────────────────
+        import duckdb as _duckdb
+        parquet_path = DUCKDB_STORES[spec.dataset_id]
+        print(f"🦆 /charts Tier 2: aggregating via DuckDB on {parquet_path}")
+        conn = _duckdb.connect()
+        conn.execute(f"CREATE VIEW df AS SELECT * FROM read_parquet('{parquet_path}')")
+
+        agg_sql_map = {"sum": "SUM", "avg": "AVG", "min": "MIN", "max": "MAX"}
+        dims_quoted = [f'"{d}"' for d in spec.dimensions]
+        dims_sql = ", ".join(dims_quoted)
+
+        if spec.agg == "count":
+            if spec.dimensions:
+                select_sql = f"{dims_sql}, COUNT(*) AS \"count\""
+                group_sql  = f"GROUP BY {dims_sql}"
+            else:
+                select_sql = 'COUNT(*) AS "count"'
+                group_sql  = ""
+            measures_for_title = ["count"]
+        else:
+            sql_agg = agg_sql_map.get(spec.agg, "SUM")
+            meas_parts = [f'{sql_agg}("{m}") AS "{m}"' for m in spec.measures]
+            select_sql = (f"{dims_sql}, " if spec.dimensions else "") + ", ".join(meas_parts)
+            group_sql  = (f"GROUP BY {dims_sql}" if spec.dimensions else "")
+            measures_for_title = list(spec.measures)
+
+        where_sql = ""
+        filter_params: list = []
+        if spec.filters:
+            clauses = []
+            for col, allowed_vals in (spec.filters or {}).items():
+                # allowed_vals is List[str] — use IN with parameterized placeholders
+                # to prevent SQL injection from filter values.
+                vals = allowed_vals if isinstance(allowed_vals, list) else [allowed_vals]
+                if not vals:
+                    continue
+                placeholders = ", ".join(["?" for _ in vals])
+                clauses.append(f'"{col}" IN ({placeholders})')
+                filter_params.extend(str(v) for v in vals)
+            if clauses:
+                where_sql = "WHERE " + " AND ".join(clauses)
+
+        sort_sql = ""
+        if spec.dimensions and (spec.sort_order or "dataset") != "dataset":
+            measure_col = (spec.measures[0] if spec.measures else "count")
+            direction = "DESC" if "desc" in (spec.sort_order or "").lower() else "ASC"
+            sort_sql = f'ORDER BY "{measure_col}" {direction}'
+
+        # Hard cap: GROUP BY on high-cardinality Tier 2 data can return millions of
+        # rows. 5000 is more than enough for any chart type.
+        CHART_RESULT_CAP = 5000
+        effective_limit = min(spec.top_k, CHART_RESULT_CAP) if spec.top_k else CHART_RESULT_CAP
+        limit_sql = f"LIMIT {effective_limit}"
+
+        sql = f"SELECT {select_sql} FROM df {where_sql} {group_sql} {sort_sql} {limit_sql}".strip()
+        print(f"   DuckDB SQL: {sql}")
+
+        _raw_result = conn.execute(sql, filter_params or None).df()
+        # Belt-and-suspenders guard: LIMIT is already in the SQL, but truncate
+        # here as well in case the query was rewritten or the cap was overridden.
+        if len(_raw_result) > CHART_RESULT_CAP:
+            print(f"⚠️  /charts Tier 2 result clipped: {len(_raw_result):,} → {CHART_RESULT_CAP:,} rows")
+            _raw_result = _raw_result.head(CHART_RESULT_CAP)
+        table_clean = _clean_dataframe_for_json(_raw_result)
+        table_records = table_clean.to_dict(orient="records")
+
     else:
-        # Aggregate from dataset
+        # ── TIER 1: aggregate from pandas DATASETS ──────────────────────────
         df = DATASETS[spec.dataset_id]
-        
+
         # Apply filters before aggregation (Filter Early, Aggregate Later)
         if spec.filters:
             print(f"🔍 Applying filters: {spec.filters}")
             original_rows = len(df)
             df = _apply_filters(df, spec.filters)
             print(f"   Filtered from {original_rows} to {len(df)} rows")
-        
+
         table = _agg(df, spec.dimensions, spec.measures, spec.agg, spec.sort_order or "dataset")
         table = _apply_top_k_runtime(table, spec.top_k, spec.measures)
         measures_for_title = list(spec.measures)
         if not measures_for_title and spec.agg == "count":
             measures_for_title = ["count"]
-        
+
         # Clean NaN/Inf values before JSON serialization
         table_clean = _clean_dataframe_for_json(table)
         table_records = table_clean.to_dict(orient="records")
@@ -3645,12 +4324,28 @@ async def get_chart_table(req: ChartTableRequest):
                     "total_rows": 0
                 }
         
-        # For regular charts, use the original aggregation logic
+        # For regular charts, use the original aggregation logic (Tier 1)
+        # For Tier 2, re-use the pre-computed table stored in the chart object
         dataset_id = chart["dataset_id"]
-        
+
+        if dataset_id in DUCKDB_STORES:
+            # Chart already has its aggregated result stored — no DataFrame needed
+            _t2_table = chart.get("table", [])
+            _t2_headers = list(_t2_table[0].keys()) if _t2_table else []
+            _t2_rows = [
+                [row.get(h) for h in _t2_headers] for row in _t2_table
+            ]
+            return {
+                "chart_id": req.chart_id,
+                "title": chart.get("title", "Chart Table"),
+                "headers": _t2_headers,
+                "rows": _t2_rows,
+                "total_rows": len(_t2_rows),
+            }
+
         if dataset_id not in DATASETS:
             raise HTTPException(status_code=404, detail="Dataset not found")
-        
+
         df = DATASETS[dataset_id]
         dimensions = chart.get("dimensions", [])
         measures = chart.get("measures", [])
@@ -3968,10 +4663,9 @@ async def fuse_with_ai(req: FuseWithAIRequest):
         raise HTTPException(status_code=400, detail="Charts must be from the same dataset")
     
     dataset_id = c1["dataset_id"]
-    df = DATASETS.get(dataset_id)
-    
-    if df is None:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
+    df = DATASETS.get(dataset_id)  # None for Tier 2 — only used for dtype context below
     
     # Validate both are 1D+1M
     def is_1d_1m(chart):
@@ -4016,16 +4710,29 @@ async def fuse_with_ai(req: FuseWithAIRequest):
             context_str += "Column Descriptions:\n"
             col_desc_map = {col.get('name'): col.get('description', '') for col in columns_info}
             
+            # Build dtype map from schema cols (works for both Tier 1 and Tier 2)
+            _schema_cols_fuse = columns_info or (tier2_engine.get_parquet_schema(dataset_id) if df is None else [])
+            _dtype_map = (
+                {c["name"]: c.get("type", c.get("col_type", "unknown")) for c in _schema_cols_fuse}
+                if df is None
+                else dict(df.dtypes.astype(str))
+            )
             for var in all_dimensions + all_measures:
                 desc = col_desc_map.get(var, 'No description available')
-                col_type = dict(df.dtypes.astype(str)).get(var, 'unknown')
+                col_type = _dtype_map.get(var, 'unknown')
                 context_str += f"- {var} ({col_type}): {desc}\n"
-    else:
-        # Fallback to basic column info
-        context_str = "Column Types:\n"
-        for var in all_dimensions + all_measures:
-            col_type = dict(df.dtypes.astype(str)).get(var, 'unknown')
-            context_str += f"- {var}: {col_type}\n"
+        else:
+            # Fallback to basic column info
+            context_str = "Column Types:\n"
+            _schema_cols_fuse2 = tier2_engine.get_parquet_schema(dataset_id) if df is None else []
+            _dtype_map2 = (
+                {c["name"]: c.get("type", c.get("col_type", "unknown")) for c in _schema_cols_fuse2}
+                if df is None
+                else dict(df.dtypes.astype(str))
+            )
+            for var in all_dimensions + all_measures:
+                col_type = _dtype_map2.get(var, 'unknown')
+                context_str += f"- {var}: {col_type}\n"
     
     # Create AI prompt
     prompt = f"""You are a data visualization expert. Two charts are being merged, and you need to select the best 3 variables.
@@ -4149,14 +4856,23 @@ async def histogram(req: HistogramRequest):
     Returns raw numeric values for a measure to create histograms on the frontend.
     Includes statistical summary (sum, avg, min, max, count).
     """
-    if req.dataset_id not in DATASETS:
+    if req.dataset_id not in DATASETS and req.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    df = DATASETS[req.dataset_id]
-    if req.measure not in df.columns:
-        raise HTTPException(status_code=400, detail=f"Measure column not found: {req.measure}")
 
-    # Convert to numeric and drop NaNs for clean histogram
-    series = pd.to_numeric(df[req.measure], errors="coerce").dropna()
+    if req.dataset_id in DUCKDB_STORES:
+        import duckdb as _duckdb
+        _hist_path = DUCKDB_STORES[req.dataset_id]
+        _hist_df = _duckdb.connect().execute(
+            f'SELECT "{req.measure}" FROM read_parquet(\'{_hist_path}\') '
+            f"USING SAMPLE 500000 ROWS"
+        ).df()
+        series = pd.to_numeric(_hist_df[req.measure], errors="coerce").dropna()
+    else:
+        df = DATASETS[req.dataset_id]
+        if req.measure not in df.columns:
+            raise HTTPException(status_code=400, detail=f"Measure column not found: {req.measure}")
+        series = pd.to_numeric(df[req.measure], errors="coerce").dropna()
+
     stats = {
         "sum": float(series.sum()),
         "avg": float(series.mean()),
@@ -4164,7 +4880,6 @@ async def histogram(req: HistogramRequest):
         "min": float(series.min()),
         "count": int(series.count()),
     }
-    # Return raw values; frontend will build the histogram bins
     values = series.tolist()
     return {"measure": req.measure, "values": values, "stats": stats}
 
@@ -4176,17 +4891,29 @@ async def dimension_counts(req: DimensionCountRequest):
     Returns value counts for a categorical dimension.
     Used for bar charts and filter value lists.
     """
-    if req.dataset_id not in DATASETS:
+    if req.dataset_id not in DATASETS and req.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    df = DATASETS[req.dataset_id]
-    if req.dimension not in df.columns:
-        raise HTTPException(status_code=400, detail=f"Dimension column not found: {req.dimension}")
 
-    series = df[req.dimension].dropna()
-    vc = series.value_counts(dropna=False)
-    labels = [str(k) for k in vc.index.tolist()]
-    counts = [int(v) for v in vc.tolist()]
-    return {"dimension": req.dimension, "labels": labels, "counts": counts, "total": int(series.shape[0])}
+    if req.dataset_id in DUCKDB_STORES:
+        _dimcount_result = tier2_engine.execute_duckdb_query(
+            req.dataset_id,
+            f'SELECT "{req.dimension}", COUNT(*) AS _cnt '
+            f'FROM df GROUP BY 1 ORDER BY 2 DESC LIMIT 500',
+        )
+        labels = [str(v) for v in _dimcount_result[req.dimension].tolist()]
+        counts = [int(v) for v in _dimcount_result["_cnt"].tolist()]
+        total = sum(counts)
+    else:
+        df = DATASETS[req.dataset_id]
+        if req.dimension not in df.columns:
+            raise HTTPException(status_code=400, detail=f"Dimension column not found: {req.dimension}")
+        series = df[req.dimension].dropna()
+        vc = series.value_counts(dropna=False)
+        labels = [str(k) for k in vc.index.tolist()]
+        counts = [int(v) for v in vc.tolist()]
+        total = int(series.shape[0])
+
+    return {"dimension": req.dimension, "labels": labels, "counts": counts, "total": total}
 
 
 @app.post("/chart_dimension_values")
@@ -4284,23 +5011,28 @@ async def get_dataset_measures(dataset_id: str):
     Returns available measures, dimensions, and aggregation options for a dataset.
     Used for autocomplete and validation in expression nodes.
     """
-    if dataset_id not in DATASETS:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
-    df = DATASETS[dataset_id]
-    measures = []
-    dimensions = []
-    
-    for col in df.columns:
-        if df[col].dtype in ['int64', 'int32', 'float64', 'float32', 'int', 'float']:
-            measures.append(col)
-        else:
-            dimensions.append(col)
-    
+
+    if dataset_id in DUCKDB_STORES:
+        meta = DATASET_METADATA.get(dataset_id, {})
+        schema_cols = meta.get("columns") or tier2_engine.get_parquet_schema(dataset_id)
+        measures = [c["name"] for c in schema_cols if c.get("col_type") == "measure"]
+        dimensions = [c["name"] for c in schema_cols if c.get("col_type") == "dimension"]
+    else:
+        df = DATASETS[dataset_id]
+        measures = []
+        dimensions = []
+        for col in df.columns:
+            if df[col].dtype in ['int64', 'int32', 'float64', 'float32', 'int', 'float']:
+                measures.append(col)
+            else:
+                dimensions.append(col)
+
     return {
         "measures": measures,
         "dimensions": dimensions,
-        "aggregations": ["Sum", "Avg", "Min", "Max", "Count"]
+        "aggregations": ["Sum", "Avg", "Min", "Max", "Count"],
     }
 
 
@@ -4372,33 +5104,43 @@ async def ai_explore_data(request: AIExploreRequest):
             raise HTTPException(status_code=404, detail="Chart not found")
         chart_context = CHARTS[request.chart_id]
         dataset_id = chart_context["dataset_id"]
-        
+
+        # Guard: dataset must exist in one of the two stores
+        if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
         # Check if this is a derived/transformed chart
         is_derived = chart_context.get('is_derived', False)
-        
-        if is_derived:
-            # For derived charts, use the chart's table directly
-            analysis_data = pd.DataFrame(chart_context['table'])
+        is_tier2 = dataset_id in DUCKDB_STORES
+
+        if is_derived or is_tier2:
+            # For derived charts OR Tier 2 datasets, use the chart's pre-computed
+            # table directly — no pandas DataFrame needed.
+            analysis_data = pd.DataFrame(chart_context.get('table', []))
+            if is_tier2:
+                _full_rows = DATASET_METADATA.get(dataset_id, {}).get("row_count", 0)
+                _tier_label = f"{chart_context.get('title', 'Chart')} aggregation ({_full_rows:,} total rows)"
+            else:
+                _tier_label = f"Transformed chart data: {chart_context.get('title', 'Untitled')}"
             scope_info = {
-                'type': 'derived',
-                'rows': len(analysis_data),
-                'description': f"Transformed chart data: {chart_context.get('title', 'Untitled')}"
+                'type': 'derived' if is_derived else 'scoped',
+                'rows': _full_rows if is_tier2 else len(analysis_data),
+                'description': _tier_label,
+                'chart_title': chart_context.get('title', 'Untitled'),
             }
-            print(f"🎯 Derived chart query: analyzing {len(analysis_data)} rows from transformed table")
+            print(f"🎯 /ai-explore chart query ({_tier_label}): {len(analysis_data)} rows from stored table")
         else:
-            # For regular charts, filter original dataset by chart's dimension values
+            # Tier 1: filter original pandas DataFrame by chart's dimension values
             full_dataset = DATASETS[dataset_id]
             chart_table = pd.DataFrame(chart_context['table'])
             dimensions = chart_context.get('dimensions', [])
-            
+
             if dimensions and len(chart_table) > 0:
-                # Extract unique dimension values from chart
                 dimension_col = dimensions[0]
-                
+
                 if dimension_col in chart_table.columns:
                     dimension_values = chart_table[dimension_col].unique()
-                    
-                    # Filter full dataset to only rows matching chart's dimensions
+
                     if dimension_col in full_dataset.columns:
                         analysis_data = full_dataset[
                             full_dataset[dimension_col].isin(dimension_values)
@@ -4407,41 +5149,79 @@ async def ai_explore_data(request: AIExploreRequest):
                             'type': 'scoped',
                             'rows': len(analysis_data),
                             'description': f"{len(dimension_values)} {dimension_col} values from chart",
-                            'chart_title': chart_context.get('title', 'Untitled')
+                            'chart_title': chart_context.get('title', 'Untitled'),
                         }
-                        print(f"🎯 Scoped query: analyzing {len(analysis_data)} rows " +
+                        print(f"🎯 Scoped query: analyzing {len(analysis_data)} rows "
                               f"(filtered to {len(dimension_values)} {dimension_col} values)")
                     else:
-                        # Dimension column doesn't exist in dataset, fall back to full
                         analysis_data = full_dataset
                         scope_info['type'] = 'global'
                         print(f"⚠️ Dimension '{dimension_col}' not in dataset, using full dataset")
                 else:
-                    # No valid dimension in chart table, use full dataset
                     analysis_data = full_dataset
                     scope_info['type'] = 'global'
                     print(f"⚠️ No valid dimensions, using full dataset")
             else:
-                # No dimensions or empty chart, use full dataset
                 analysis_data = full_dataset
                 scope_info['type'] = 'global'
                 print(f"📊 No dimensions to scope by, using full dataset")
-                
+
     elif request.dataset_id:
         # Dataset-level query (no chart context)
         dataset_id = request.dataset_id
-        analysis_data = DATASETS[dataset_id]
-        scope_info = {
-            'type': 'global',
-            'rows': len(analysis_data),
-            'description': 'Full dataset'
-        }
-        print(f"📊 Global dataset query: {len(analysis_data)} rows")
+
+        # Guard: dataset must exist in one of the two stores
+        if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+        if dataset_id in DUCKDB_STORES:
+            # Tier 2: generate and execute DuckDB SQL on the FULL dataset rather
+            # than sampling, so aggregation results (SUM, GROUP BY) are accurate.
+            _t2_meta = DATASET_METADATA.get(dataset_id, {})
+            _t2_row_count = _t2_meta.get("row_count", 0)
+            _t2_schema = _t2_meta.get("columns") or tier2_engine.get_parquet_schema(dataset_id)
+            print(f"🦆 /ai-explore Tier 2: generating DuckDB SQL for full-dataset query")
+            _ai_formulator_t2 = GeminiDataFormulator(
+                api_key=request.api_key, model=request.model, gemma_model=request.gemma_model
+            )
+            _t2_sql, _t2_token_usage = _ai_formulator_t2.generate_duckdb_sql(
+                user_query=request.user_query,
+                schema=_t2_schema,
+                view_name="df",
+                row_count=_t2_row_count,
+            )
+            print(f"   Generated SQL: {_t2_sql[:120]}{'...' if len(_t2_sql) > 120 else ''}")
+            _t2_result = _ai_formulator_t2._execute_via_duckdb(
+                dataset_id=dataset_id,
+                sql=_t2_sql,
+                user_query=request.user_query,
+                row_count=_t2_row_count,
+            )
+            # Use the DuckDB result DataFrame as analysis_data so get_text_analysis
+            # can format a clean text answer from accurate full-dataset numbers.
+            _result_records = _t2_result.get("result_data") or []
+            _result_cols = _t2_result.get("result_columns") or []
+            analysis_data = (
+                pd.DataFrame(_result_records, columns=_result_cols)
+                if _result_records and isinstance(_result_records, list)
+                else pd.DataFrame()
+            )
+            scope_info = {
+                'type': 'global',
+                'rows': _t2_row_count,
+                'description': f'Full dataset ({_t2_row_count:,} rows via DuckDB SQL)',
+            }
+            print(f"📊 Tier 2 full-dataset query: {len(analysis_data)} result rows")
+        else:
+            analysis_data = DATASETS[dataset_id]
+            scope_info = {
+                'type': 'global',
+                'rows': len(analysis_data),
+                'description': 'Full dataset',
+            }
+            print(f"📊 Global dataset query: {len(analysis_data)} rows")
     else:
         raise HTTPException(status_code=400, detail="Either chart_id or dataset_id must be provided")
-    
-    if dataset_id not in DATASETS:
-        raise HTTPException(status_code=404, detail="Dataset not found")
     
     try:
         print(f"🤖 AI Exploration started:")
@@ -4531,25 +5311,48 @@ async def ai_calculate_metric(request: MetricCalculationRequest):
     Returns:
         success, value, formatted_value, explanation, token_usage
     """
-    if request.dataset_id not in DATASETS:
+    if request.dataset_id not in DATASETS and request.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
-    df = DATASETS[request.dataset_id]
-    
+
     try:
         print(f"🧮 AI Metric calculation started:")
         print(f"   Query: '{request.user_query}'")
         print(f"   Dataset: {request.dataset_id}")
-        print(f"   Data shape: {df.shape}")
         print(f"   Model: {request.model}")
-        print(f"   API Key: {'*' * (len(request.api_key or '')-8) + (request.api_key or '')[-8:] if (request.api_key or '') and len(request.api_key) > 8 else '***'}")
-        
-        # Create AI formulator with user's credentials
+
         ai_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
-        
-        # Use AI to calculate the metric
+
+        # ── Tier 2: generate DuckDB SQL and execute on full Parquet ──────────
+        if request.dataset_id in DUCKDB_STORES:
+            t2_schema = DATASET_METADATA.get(request.dataset_id, {}).get("columns", [])
+            t2_rows   = DATASET_METADATA.get(request.dataset_id, {}).get("row_count", 0)
+            print(f"🦆 ai-calculate-metric Tier 2: generating DuckDB SQL for full {t2_rows:,}-row Parquet")
+            from tier2_engine import execute_duckdb_query as _metric_exec
+            sql, _ = ai_formulator.generate_duckdb_sql(request.user_query, t2_schema, "df", t2_rows)
+            result_df = _metric_exec(request.dataset_id, sql)
+            if result_df is None or result_df.empty:
+                raise HTTPException(status_code=422, detail="Metric query returned no results.")
+            val = result_df.iloc[0, 0]
+            try:
+                numeric_val = float(val)
+                formatted   = f"{numeric_val:,.2f}" if numeric_val == int(numeric_val) else f"{numeric_val:,.4f}"
+            except (TypeError, ValueError):
+                numeric_val = None
+                formatted   = str(val)
+            return {
+                "success":         True,
+                "value":           numeric_val,
+                "formatted_value": formatted,
+                "expression":      sql,
+                "explanation":     f"Computed via DuckDB SQL on full {t2_rows:,}-row dataset",
+                "query":           request.user_query,
+                "token_usage":     {},
+            }
+
+        # ── Tier 1: pandas calculation on in-memory DataFrame ────────────────
+        df = DATASETS[request.dataset_id]
+        print(f"   Data shape: {df.shape}")
         result = ai_formulator.calculate_metric(request.user_query, request.dataset_id, df)
-        
         print(f"🧮 AI Metric calculation result:")
         print(f"   Success: {result.get('success', False)}")
         if result.get('success'):
@@ -4557,15 +5360,15 @@ async def ai_calculate_metric(request: MetricCalculationRequest):
             print(f"   Formatted: {result.get('formatted_value')}")
         else:
             print(f"   Error: {result.get('error')}")
-        
         return result
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ AI Metric calculation failed: {str(e)}")
         error_message = str(e)
         if "401" in error_message or "403" in error_message or "API key" in error_message:
             error_message += " Please check your API key in Settings."
-        
         raise HTTPException(status_code=500, detail=f"Failed to calculate metric: {error_message}")
 
 
@@ -4848,20 +5651,31 @@ async def analyze_dataset(request: DatasetAnalysisRequest):
         3. Uses Gemini LLM for semantic understanding
         4. Stores results for future retrieval
     """
-    if request.dataset_id not in DATASETS:
+    if request.dataset_id not in DATASETS and request.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
     try:
-        df = DATASETS[request.dataset_id]
-        
+        if request.dataset_id in DATASETS:
+            df = DATASETS[request.dataset_id]
+            tier_label = "Tier 1 (pandas)"
+        else:
+            print(f"🔍 analyze-dataset: Tier 2 dataset {request.dataset_id[:8]} — sampling 100k rows (random) from Parquet")
+            import duckdb as _duckdb
+            parquet_path = DUCKDB_STORES[request.dataset_id]
+            df = _duckdb.connect().execute(
+                f"SELECT * FROM read_parquet('{parquet_path}') USING SAMPLE 100000 ROWS"
+            ).df()
+            tier_label = "Tier 2 (Parquet sample)"
+
         # Get dataset filename from metadata or use ID
         dataset_name = request.dataset_id[:8]
         if request.dataset_id in DATASET_METADATA:
             stored_filename = DATASET_METADATA[request.dataset_id].get("filename")
             if stored_filename:
                 dataset_name = stored_filename
-        
+
         print(f"🔍 Starting analysis for dataset: {request.dataset_id}")
+        print(f"   Tier: {tier_label}")
         print(f"   Dataset shape: {df.shape}")
         print(f"   API Key provided: {'Yes' if request.api_key else 'No'}")
         print(f"   Model: {request.model}")
@@ -4875,10 +5689,15 @@ async def analyze_dataset(request: DatasetAnalysisRequest):
             gemma_model=request.gemma_model
         )
         
-        # Preserve upload-time fields (filename, timestamp, file_type) that
-        # would otherwise be lost when we overwrite DATASET_METADATA.
+        # Preserve upload-time fields that would otherwise be lost when we
+        # overwrite DATASET_METADATA. storage_tier / parquet_path are critical
+        # for Tier 2 routing — losing them causes all subsequent endpoints
+        # (charts, agent queries) to silently fall back to pandas and 404.
         existing_meta = DATASET_METADATA.get(request.dataset_id, {})
-        for key in ("filename", "upload_timestamp", "file_type"):
+        for key in (
+            "filename", "upload_timestamp", "file_type",
+            "storage_tier", "parquet_path", "parquet_size_mb", "row_count",
+        ):
             if key in existing_meta:
                 analysis_result[key] = existing_meta[key]
 
@@ -4921,26 +5740,30 @@ async def save_dataset_metadata(request: DatasetMetadataSaveRequest):
     
     Used by: Frontend upload panel after user edits AI-generated descriptions
     """
-    if request.dataset_id not in DATASETS:
+    if request.dataset_id not in DATASETS and request.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
     try:
         print(f"💾 Saving metadata for dataset: {request.dataset_id}")
         print(f"   Dataset summary length: {len(request.dataset_summary)}")
         print(f"   Column descriptions: {len(request.column_descriptions)} columns")
-        
+
         # Get existing metadata or create new
         if request.dataset_id in DATASET_METADATA:
             metadata = DATASET_METADATA[request.dataset_id]
         else:
-            # Create basic metadata structure if none exists
-            df = DATASETS[request.dataset_id]
+            # Build basic metadata from schema (works for both Tier 1 and Tier 2)
+            if request.dataset_id in DUCKDB_STORES:
+                _meta_cols = tier2_engine.get_parquet_schema(request.dataset_id)
+            else:
+                df = DATASETS[request.dataset_id]
+                _meta_cols = [{"name": col, "description": ""} for col in df.columns]
             metadata = {
                 "dataset_name": f"dataset_{request.dataset_id[:8]}",
                 "dataset_summary": "",
-                "columns": [{"name": col, "description": ""} for col in df.columns],
+                "columns": _meta_cols,
                 "token_usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
-                "success": True
+                "success": True,
             }
         
         # Update with user-provided data
@@ -4966,6 +5789,17 @@ async def save_dataset_metadata(request: DatasetMetadataSaveRequest):
         
         # Store updated metadata
         DATASET_METADATA[request.dataset_id] = metadata
+
+        # Persist analysis snapshot so it survives page refresh / server restart
+        _ds_entry = _local_store.setdefault("datasets", {}).get(request.dataset_id)
+        if _ds_entry is not None:
+            _ds_entry["analysis"] = {
+                "dataset_summary": metadata.get("dataset_summary", ""),
+                "columns": metadata.get("columns", []),
+                "dimensions": metadata.get("dimensions"),
+                "measures": metadata.get("measures"),
+            }
+            _save_local_store(_local_store)
         
         print(f"✅ Metadata saved successfully for: {request.dataset_id}")
         
@@ -4988,7 +5822,7 @@ async def update_column_types(dataset_id: str, req: ColumnTypesUpdate):
     Update the dimension/measure classification for a dataset in-session.
     Called when the user edits the column type dropdown during the Analyse step.
     """
-    if dataset_id not in DATASET_METADATA and dataset_id not in DATASETS:
+    if dataset_id not in DATASET_METADATA and dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
     meta = DATASET_METADATA.get(dataset_id, {})
     meta["dimensions"] = req.dimensions
@@ -5013,9 +5847,9 @@ async def get_dataset_metadata(dataset_id: str):
     
     Used by: Frontend to display existing analysis results and for chart generation context
     """
-    if dataset_id not in DATASETS:
+    if dataset_id not in DATASETS and dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
     if dataset_id not in DATASET_METADATA:
         raise HTTPException(status_code=404, detail="Dataset metadata not found. Please run analysis first.")
     
@@ -5061,48 +5895,64 @@ async def suggest_charts(request: ChartSuggestionRequest):
         3. Uses Gemini LLM for chart recommendations
         4. Validates and processes AI response
     """
-    if request.dataset_id not in DATASETS:
+    if request.dataset_id not in DATASETS and request.dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    
+
     if request.dataset_id not in DATASET_METADATA:
         raise HTTPException(status_code=404, detail="Dataset metadata not found. Please run analysis first.")
-    
+
     try:
-        # Get dataset and metadata
-        df = DATASETS[request.dataset_id]
         metadata = DATASET_METADATA[request.dataset_id]
-        
+
         # Validate and clamp num_charts to acceptable range (1-5)
         num_charts = max(1, min(5, request.num_charts or 4))
-        
+
         print(f"🎯 Starting chart suggestions for dataset: {request.dataset_id}")
         print(f"   User goal: '{request.goal}'")
-        print(f"   Dataset shape: {df.shape}")
         print(f"   Requested charts: {num_charts}")
         print(f"   API Key provided: {'Yes' if request.api_key else 'No'}")
-        
+
         if not request.api_key:
             return ChartSuggestionResponse(
                 success=False,
                 suggestions=[],
                 token_usage={"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
-                error="API key required for chart suggestions"
+                error="API key required for chart suggestions",
             )
-        
-        # Get available dimensions and measures
-        categorized = _categorize_columns(df)
-        available_dimensions = categorized["dimensions"]
-        available_measures = categorized["measures"]
+
+        # Get available dimensions and measures (schema-only — no DataFrame load)
+        if request.dataset_id in DUCKDB_STORES:
+            schema_cols = metadata.get("columns") or tier2_engine.get_parquet_schema(request.dataset_id)
+            available_dimensions = [c["name"] for c in schema_cols if c.get("col_type") == "dimension"]
+            available_measures = [c["name"] for c in schema_cols if c.get("col_type") == "measure"]
+            _shape_str = f"(~{metadata.get('row_count', '?'):,} rows × {len(schema_cols)} cols)"
+        else:
+            df = DATASETS[request.dataset_id]
+            categorized = _categorize_columns(df)
+            available_dimensions = categorized["dimensions"]
+            available_measures = categorized["measures"]
+            _shape_str = str(df.shape)
+        print(f"   Dataset shape: {_shape_str}")
         
         # Prepare dataset schema for AI
+        _total_rows = (
+            metadata.get("row_count", 0)
+            if request.dataset_id in DUCKDB_STORES
+            else len(df)
+        )
+        _total_cols = (
+            len(available_dimensions) + len(available_measures)
+            if request.dataset_id in DUCKDB_STORES
+            else len(df.columns)
+        )
         schema_data = {
             "dataset_name": metadata.get("dataset_name", "dataset"),
             "dataset_summary": metadata.get("dataset_summary", ""),
-            "total_rows": len(df),
-            "total_columns": len(df.columns),
+            "total_rows": _total_rows,
+            "total_columns": _total_cols,
             "dimensions": available_dimensions,
             "measures": available_measures,
-            "columns": metadata.get("columns", [])
+            "columns": metadata.get("columns", []),
         }
         
         # Create AI prompt for chart suggestions
@@ -5308,9 +6158,8 @@ async def generate_chart_insights(request: ChartInsightRequest):
         raise HTTPException(status_code=404, detail="Chart not found")
     
     chart = CHARTS[request.chart_id]
-    dataset = DATASETS.get(chart["dataset_id"])
-    
-    if dataset is None:
+    _chart_dataset_id = chart["dataset_id"]
+    if _chart_dataset_id not in DATASETS and _chart_dataset_id not in DUCKDB_STORES:
         raise HTTPException(status_code=404, detail="Dataset not found")
     
     # Clear any stale cached insights for this chart to ensure fresh generation
@@ -5546,8 +6395,7 @@ async def transform_chart(request: ChartTransformRequest):
         # Regular /charts charts use dataset_id directly.
         raw_ds_id = parent_chart.get("source_dataset_id") or parent_chart.get("dataset_id")
 
-        if not raw_ds_id or raw_ds_id not in DATASETS:
-            # Last-resort: ephemeral dataset_id may itself be gone — surface a clear error
+        if not raw_ds_id or (raw_ds_id not in DATASETS and raw_ds_id not in DUCKDB_STORES):
             raise HTTPException(
                 status_code=404,
                 detail=(
@@ -5558,95 +6406,151 @@ async def transform_chart(request: ChartTransformRequest):
             )
 
         # ── 3. Pre-join if accepted relationships exist ───────────────────────
-        # W4+W5: Use one-sided match so cross-dataset joins actually work.
-        # Old code required BOTH dataset_a_id AND dataset_b_id to be in [raw_ds_id]
-        # (a single-element list), making it mathematically impossible to ever find a match.
         all_rels = [
             r for r in DATASET_RELATIONSHIPS
             if (r.get("dataset_a_id") == raw_ds_id or r.get("dataset_b_id") == raw_ds_id)
             and r.get("status") == "accepted"
         ]
-        # Expand scope_ids to include all related tables so build_schema_context sees them
         scope_ids = [raw_ds_id] + [
             r["dataset_b_id"] if r["dataset_a_id"] == raw_ds_id else r["dataset_a_id"]
             for r in all_rels
         ]
 
-        if all_rels:
-            merged_df, _ = build_merged_dataset(raw_ds_id, all_rels, DATASETS)
-            working_df = merged_df if merged_df is not None else DATASETS[raw_ds_id]
-        else:
-            working_df = DATASETS[raw_ds_id]
-
-        merged_columns = list(working_df.columns)
-        print(f"📊 Working DataFrame: {working_df.shape}, columns: {merged_columns[:10]}{'...' if len(merged_columns) > 10 else ''}")
-
-        # ── 4. Build schema context (W5: scope_ids now includes related tables) ──
-        schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
-
-        # ── 5. Parent chart context for LLM ──────────────────────────────────
-        parent_ctx = {
-            "title":      parent_chart.get("title", "untitled chart"),
-            "dimensions": dimensions,
-            "measures":   measures,
-            "chart_type": parent_chart.get("chart_type_hint") or parent_chart.get("chart_type", "bar"),
-        }
-
-        # ── 6. Single LLM call — generate pandas code ────────────────────────
-        formulator = GeminiDataFormulator(
-            api_key=request.api_key,
-            model=request.model,
-            gemma_model=request.gemma_model,
-        )
-        result = formulator.generate_transform_code(
-            transform_request=request.user_prompt,
-            parent_chart_context=parent_ctx,
-            schema_context=schema,
-            all_datasets=DATASETS,
-            dataset_metadata=DATASET_METADATA,
-            merged_columns=merged_columns,
-        )
-
-        if not result:
-            raise HTTPException(
-                status_code=500,
-                detail="Transform code generation failed. Try rephrasing your request."
+        # ── 3 / Tier 2 early path: DuckDB SQL on full Parquet — no sampling ────
+        # For Tier 2 datasets we generate DuckDB SQL and run it against the entire
+        # Parquet file so SUM/COUNT/AVG reflect the full dataset (not a 1.87% sample).
+        _t2_precomputed = None
+        if raw_ds_id in DUCKDB_STORES:
+            t2_schema = DATASET_METADATA.get(raw_ds_id, {}).get("columns", [])
+            _t2_parent_ctx = {
+                "title":      parent_chart.get("title", "untitled chart"),
+                "dimensions": dimensions,
+                "measures":   measures,
+                "chart_type": parent_chart.get("chart_type_hint") or parent_chart.get("chart_type", "bar"),
+            }
+            _t2_formulator = GeminiDataFormulator(
+                api_key=request.api_key,
+                model=request.model,
+                gemma_model=request.gemma_model,
             )
-
-        pandas_code = result["pandas_code"]
-        new_dims     = result["dimensions"]
-        new_measures = result["measures"]
-        chart_type   = result["chart_type"]
-        new_title    = result["title"]
-        token_usage  = result.get("token_usage", {})
-
-        # ── 7. Execute pandas code natively (with one self-healing retry) ────
-        exec_result = formulator._execute_pandas_code(pandas_code, working_df, request.user_prompt)
-
-        if not exec_result.get("success") or exec_result.get("result_type") != "table":
-            exec_error = exec_result.get("answer", "Code execution returned no tabular result.")
-            print(f"⚠️ First execution failed, attempting self-heal: {exec_error}")
-            fixed_code = formulator.fix_pandas_code(
-                pandas_code, exec_error, request.user_prompt,
-                working_df.columns.tolist(),
-                parent_dims=dimensions,  # W3: keep dimension lock during self-heal
+            sql_spec = _t2_formulator.generate_transform_duckdb_sql(
+                transform_request=request.user_prompt,
+                parent_chart_context=_t2_parent_ctx,
+                schema_columns=t2_schema,
+                view_name="df",
             )
-            if fixed_code:
-                exec_result = formulator._execute_pandas_code(fixed_code, working_df, request.user_prompt)
-                if exec_result.get("success") and exec_result.get("result_type") == "table":
-                    pandas_code = fixed_code  # store the working code in lineage
-                    print("✅ Self-heal succeeded on retry")
-                else:
-                    error_hint = exec_result.get("answer", exec_error)
-                    raise HTTPException(status_code=422, detail=f"Transform execution failed: {error_hint}")
+            if not sql_spec or not sql_spec.get("sql"):
+                raise HTTPException(
+                    status_code=500,
+                    detail="Transform SQL generation failed for large dataset. Try rephrasing your request."
+                )
+            from tier2_engine import execute_duckdb_query as _t2_exec_query
+            _t2_result_df = _t2_exec_query(raw_ds_id, sql_spec["sql"])
+            if _t2_result_df is None or _t2_result_df.empty:
+                raise HTTPException(status_code=422, detail="Transform produced an empty result on large dataset.")
+            print(f"🦆 chart-transform Tier 2 DuckDB: {len(_t2_result_df)} rows returned from full Parquet")
+            _t2_precomputed = {
+                "result_data":  _t2_result_df.to_dict(orient="records"),
+                "result_cols":  list(_t2_result_df.columns),
+                "new_dims":     sql_spec.get("dimensions", dimensions),
+                "new_measures": sql_spec.get("measures", measures),
+                "chart_type":   sql_spec.get("chart_type", "bar"),
+                "new_title":    sql_spec.get("title", request.user_prompt),
+                "token_usage":  sql_spec.get("token_usage", {}),
+                "pandas_code":  sql_spec["sql"],  # stored in lineage for traceability
+            }
+
+        if _t2_precomputed is None:
+            # ── Tier 1 / merged path: existing working_df + pandas-code execution ──
+            if all_rels:
+                merged_df, _ = build_merged_dataset(raw_ds_id, all_rels, DATASETS)
+                working_df = merged_df if merged_df is not None else DATASETS[raw_ds_id]
             else:
-                raise HTTPException(status_code=422, detail=f"Transform execution failed: {exec_error}")
+                working_df = DATASETS[raw_ds_id]
 
-        result_data = exec_result.get("result_data", [])
-        if not result_data:
-            raise HTTPException(status_code=422, detail="Transform produced an empty result set.")
+            merged_columns = list(working_df.columns)
+            print(f"📊 Working DataFrame: {working_df.shape}, columns: {merged_columns[:10]}{'...' if len(merged_columns) > 10 else ''}")
 
-        result_cols = exec_result.get("result_columns") or list(result_data[0].keys())
+            # ── 4. Build schema context ───────────────────────────────────────────
+            schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
+
+            # ── 5. Parent chart context for LLM ──────────────────────────────────
+            parent_ctx = {
+                "title":      parent_chart.get("title", "untitled chart"),
+                "dimensions": dimensions,
+                "measures":   measures,
+                "chart_type": parent_chart.get("chart_type_hint") or parent_chart.get("chart_type", "bar"),
+            }
+
+            # ── 6. Single LLM call — generate pandas code ────────────────────────
+            formulator = GeminiDataFormulator(
+                api_key=request.api_key,
+                model=request.model,
+                gemma_model=request.gemma_model,
+            )
+            result = formulator.generate_transform_code(
+                transform_request=request.user_prompt,
+                parent_chart_context=parent_ctx,
+                schema_context=schema,
+                all_datasets=DATASETS,
+                dataset_metadata=DATASET_METADATA,
+                merged_columns=merged_columns,
+            )
+
+            if not result:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Transform code generation failed. Try rephrasing your request."
+                )
+
+            pandas_code = result["pandas_code"]
+            new_dims     = result["dimensions"]
+            new_measures = result["measures"]
+            chart_type   = result["chart_type"]
+            new_title    = result["title"]
+            token_usage  = result.get("token_usage", {})
+
+            # ── 7. Execute pandas code natively (with one self-healing retry) ────
+            exec_result = formulator._execute_pandas_code(pandas_code, working_df, request.user_prompt)
+
+            if not exec_result.get("success") or exec_result.get("result_type") != "table":
+                exec_error = exec_result.get("answer", "Code execution returned no tabular result.")
+                print(f"⚠️ First execution failed, attempting self-heal: {exec_error}")
+                fixed_code = formulator.fix_pandas_code(
+                    pandas_code, exec_error, request.user_prompt,
+                    working_df.columns.tolist(),
+                    parent_dims=dimensions,
+                )
+                if fixed_code:
+                    exec_result = formulator._execute_pandas_code(fixed_code, working_df, request.user_prompt)
+                    if exec_result.get("success") and exec_result.get("result_type") == "table":
+                        pandas_code = fixed_code
+                        print("✅ Self-heal succeeded on retry")
+                    else:
+                        error_hint = exec_result.get("answer", exec_error)
+                        raise HTTPException(status_code=422, detail=f"Transform execution failed: {error_hint}")
+                else:
+                    raise HTTPException(status_code=422, detail=f"Transform execution failed: {exec_error}")
+
+            result_data = exec_result.get("result_data", [])
+            if not result_data:
+                raise HTTPException(status_code=422, detail="Transform produced an empty result set.")
+
+            result_cols = exec_result.get("result_columns") or list(result_data[0].keys())
+            new_dims     = new_dims
+            new_measures = new_measures
+        else:
+            # Unpack Tier 2 precomputed results into the variables expected by step 8
+            result_data  = _t2_precomputed["result_data"]
+            result_cols  = _t2_precomputed["result_cols"]
+            new_dims     = _t2_precomputed["new_dims"]
+            new_measures = _t2_precomputed["new_measures"]
+            chart_type   = _t2_precomputed["chart_type"]
+            new_title    = _t2_precomputed["new_title"]
+            token_usage  = _t2_precomputed["token_usage"]
+            pandas_code  = _t2_precomputed["pandas_code"]
+            if not result_data:
+                raise HTTPException(status_code=422, detail="Transform produced an empty result set.")
 
         # ── 8. Register as ephemeral dataset ─────────────────────────────────
         ds_id      = str(uuid.uuid4())
@@ -5782,8 +6686,8 @@ async def agent_query(request: AgentQueryRequest):
         print(f"   Session ID: {request.session_id or 'new session'}")
         print(f"   Canvas state: {len(request.canvas_state.get('charts', []))} charts, {len(request.canvas_state.get('textBoxes', []))} insights")
         
-        # Validate dataset exists
-        if request.dataset_id not in DATASETS:
+        # Validate dataset exists (Tier 1: pandas DATASETS, Tier 2: DUCKDB_STORES)
+        if request.dataset_id not in DATASETS and request.dataset_id not in DUCKDB_STORES:
             raise HTTPException(status_code=404, detail="Dataset not found")
         
         # Validate API key
@@ -5814,6 +6718,110 @@ async def agent_query(request: AgentQueryRequest):
         # Initialize Gemini formulator
         formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
         
+        # =====================================================================
+        # TIER 2 PATH: DuckDB SQL generation + Parquet execution
+        # Both ask and canvas modes for Tier 2 use this branch.
+        # =====================================================================
+        # Check DUCKDB_STORES directly as the authoritative source — metadata
+        # may not yet have storage_tier (e.g. before /analyze-dataset runs).
+        storage_tier = DATASET_METADATA.get(request.dataset_id, {}).get("storage_tier")
+        if storage_tier is None and request.dataset_id in DUCKDB_STORES:
+            storage_tier = "duckdb"
+        if storage_tier != "duckdb":
+            storage_tier = "pandas"
+        if storage_tier == "duckdb":
+            print("🦆 TIER 2 MODE: Routing query through DuckDB SQL engine")
+            t2_meta = DATASET_METADATA.get(request.dataset_id, {})
+            t2_schema = t2_meta.get("columns", [])
+            t2_row_count = t2_meta.get("row_count", 0)
+
+            # ── Chart-intent path: emit create_chart action so the canvas renders a chart ──
+            if request.mode != "ask" and _is_chart_intent(request.user_query):
+                print("📊 TIER 2: chart intent detected — extracting chart spec")
+                chart_spec = formulator.extract_chart_spec(request.user_query, t2_schema)
+                if chart_spec.get("dimensions") and chart_spec.get("measures"):
+                    print(f"📊 TIER 2 chart spec: {chart_spec}")
+                    canvas_summary = _build_slim_canvas_summary(request.canvas_state)
+                    history.append({"role": "user", "content": request.user_query, "canvas_summary": canvas_summary, "mode": request.mode})
+                    history.append({"role": "assistant", "content": f"Creating chart: {chart_spec}", "actions_summary": "create_chart", "mode": request.mode})
+                    if len(history) > CONVERSATION_MAX_TURNS * 2:
+                        history = history[-(CONVERSATION_MAX_TURNS * 2):]
+                    CONVERSATION_STORE[session_id] = history
+                    return {
+                        "success": True,
+                        "session_id": session_id,
+                        "actions": [{
+                            "type": "create_chart",
+                            "dataset_id": request.dataset_id,
+                            "dimensions": chart_spec["dimensions"],
+                            "measures": chart_spec["measures"],
+                            "agg": chart_spec.get("agg", "sum"),
+                            "chartType": chart_spec.get("chart_type", "bar"),
+                            "position": "center",
+                            "reasoning": f"Tier 2 DuckDB chart: {chart_spec}",
+                        }],
+                        "reasoning": "Tier 2: chart intent — emitting create_chart action",
+                        "token_usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
+                    }
+                else:
+                    print("⚠️ TIER 2: chart spec extraction failed, falling back to DuckDB text answer")
+
+            sql, sql_token_usage = formulator.generate_duckdb_sql(
+                user_query=request.user_query,
+                schema=t2_schema,
+                view_name="df",
+                row_count=t2_row_count,
+            )
+            print(f"🔍 Generated DuckDB SQL:\n{sql}")
+
+            ai_result = formulator._execute_via_duckdb(
+                dataset_id=request.dataset_id,
+                sql=sql,
+                user_query=request.user_query,
+                row_count=t2_row_count,
+            )
+            ai_result["token_usage"] = sql_token_usage
+
+            # Register ephemeral result as a small Tier 1 dataset so canvas
+            # components (ChartContextualToolbar etc.) can access it if needed.
+            result_df = ai_result.pop("result_df", None)
+            if result_df is not None and not result_df.empty:
+                ephemeral_id = str(uuid.uuid4())
+                DATASETS[ephemeral_id] = result_df
+                ai_result["ephemeral_dataset_id"] = ephemeral_id
+
+            canvas_summary = _build_slim_canvas_summary(request.canvas_state)
+            history.append({"role": "user", "content": request.user_query, "canvas_summary": canvas_summary, "mode": request.mode})
+            history.append({"role": "assistant", "content": ai_result.get("answer", ""), "actions_summary": "duckdb query", "mode": request.mode})
+            if len(history) > CONVERSATION_MAX_TURNS * 2:
+                history = history[-(CONVERSATION_MAX_TURNS * 2):]
+            CONVERSATION_STORE[session_id] = history
+
+            return {
+                "success": True,
+                "session_id": session_id,
+                "actions": [{"type": "ai_query", "query": request.user_query, "position": "center", "reasoning": "Tier 2 DuckDB query"}],
+                "reasoning": "Tier 2: DuckDB SQL query on Parquet dataset",
+                "token_usage": ai_result.get("token_usage", {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}),
+                "ask_mode_result": {
+                    "mode": "ask",
+                    "query": request.user_query,
+                    "answer": ai_result.get("answer", ""),
+                    "raw_analysis": ai_result.get("answer", ""),
+                    "is_refined": False,
+                    "python_code": sql,
+                    "code_steps": ai_result.get("code_steps", [sql]),
+                    "tabular_data": ai_result.get("tabular_data", []),
+                    "has_table": ai_result.get("has_table", False),
+                    "success": ai_result.get("success", True),
+                    "result_type": ai_result.get("result_type", "text"),
+                    "result_data": ai_result.get("result_data"),
+                    "result_columns": ai_result.get("result_columns"),
+                    "ephemeral_dataset_id": ai_result.get("ephemeral_dataset_id"),
+                    "merge_info": None,
+                },
+            }
+
         # =====================================================================
         # OPTIMIZATION: Skip planning LLM call in Ask mode
         # =====================================================================
@@ -5887,7 +6895,16 @@ async def agent_query(request: AgentQueryRequest):
         # CANVAS MODE: Full planning flow with conversation history
         # =====================================================================
         print("🟣 CANVAS MODE: Using full planning flow with conversation history")
-        
+
+        # Augment DATASETS with Tier 2 schema stubs so the planner sees column
+        # names/types for DuckDB-backed datasets (which are never in DATASETS).
+        _t2_stubs: Dict[str, Any] = {}
+        for _did2, _path2 in DUCKDB_STORES.items():
+            _meta2 = DATASET_METADATA.get(_did2, {})
+            _cols2 = _meta2.get("columns") or tier2_engine.get_parquet_schema(_did2) or []
+            _t2_stubs[_did2] = pd.DataFrame(columns=[c["name"] for c in _cols2])
+        _merged_datasets = {**DATASETS, **_t2_stubs}
+
         result = formulator.generate_agent_actions(
             query=request.user_query,
             canvas_state=request.canvas_state,
@@ -5896,7 +6913,7 @@ async def agent_query(request: AgentQueryRequest):
             mode=request.mode,
             conversation_history=history,
             confirmed_relationships=request.confirmed_relationships,
-            all_datasets=DATASETS,
+            all_datasets=_merged_datasets,
             schema_id=request.schema_id,
         )
         
@@ -5938,6 +6955,25 @@ async def agent_query(request: AgentQueryRequest):
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Agent query failed: {str(e)}")
+
+
+_CHART_INTENT_KEYWORDS = {
+    "chart", "plot", "bar", "histogram", "pie", "scatter", "line", "graph",
+    "visualize", "visualise", "visualize", "show", "compare", "display", "draw",
+}
+
+
+def _is_chart_intent(query: str) -> bool:
+    """Return True when the natural-language query is asking for a chart/visualisation."""
+    words = set(query.lower().split())
+    # Direct keyword match
+    if words & _CHART_INTENT_KEYWORDS:
+        return True
+    # "X by Y" phrasing (e.g. "value by country") is a common chart request
+    lower = query.lower()
+    if " by " in lower:
+        return True
+    return False
 
 
 def _build_slim_canvas_summary(canvas_state: Dict[str, Any]) -> Dict[str, Any]:
@@ -6015,6 +7051,127 @@ def _compute_measure_stats(scope_ids: List[str]) -> Dict[str, Any]:
                     "count": int(df[col].count()),
                 }
     return stats
+
+
+def _compute_measure_stats_t2(scope_ids: List[str]) -> Dict[str, Any]:
+    """
+    Tier 2 counterpart to _compute_measure_stats().
+
+    For Parquet-backed (DuckDB) datasets, runs a single aggregation SQL per
+    dataset to compute sum/mean/min/max/count for every numeric measure column.
+    Returns the same {col: {sum, mean, min, max, count}} shape, merging Tier 2
+    stats with any Tier 1 stats for mixed-tier scopes.
+    """
+    from tier2_engine import execute_duckdb_query as _t2_stats_exec
+
+    # Tier 1 stats first (unchanged for any Tier 1 datasets in scope)
+    stats: Dict[str, Any] = _compute_measure_stats(
+        [did for did in scope_ids if did in DATASETS]
+    )
+
+    for did in scope_ids:
+        if did not in DUCKDB_STORES:
+            continue
+
+        meta_cols = (
+            DATASET_METADATA.get(did, {}).get("columns")
+            or tier2_engine.get_parquet_schema(did)
+            or []
+        )
+        numeric_cols = [
+            c["name"] for c in meta_cols
+            if c.get("col_type") == "measure"
+            or c.get("type", "").lower() in {
+                "int8", "int16", "int32", "int64",
+                "uint8", "uint16", "uint32", "uint64",
+                "float32", "float64", "double", "decimal128",
+            }
+        ]
+        if not numeric_cols:
+            continue
+
+        # One query covering all columns — positional index avoids alias collision
+        agg_exprs = []
+        for col in numeric_cols:
+            safe = col.replace('"', '""')
+            agg_exprs += [
+                f'SUM("{safe}")',
+                f'AVG("{safe}")',
+                f'MIN("{safe}")',
+                f'MAX("{safe}")',
+                f'COUNT("{safe}")',
+            ]
+
+        sql = f'SELECT {", ".join(agg_exprs)} FROM df'
+        try:
+            result_df = _t2_stats_exec(did, sql)
+            if result_df is None or result_df.empty:
+                continue
+            row = result_df.iloc[0].tolist()
+            for i, col in enumerate(numeric_cols):
+                if col not in stats:
+                    base = i * 5
+                    try:
+                        stats[col] = {
+                            "sum":   float(row[base]   or 0),
+                            "mean":  float(row[base+1] or 0),
+                            "min":   float(row[base+2] or 0),
+                            "max":   float(row[base+3] or 0),
+                            "count": int(row[base+4]   or 0),
+                        }
+                    except (TypeError, IndexError, ValueError):
+                        pass
+        except Exception as exc:
+            print(f"⚠️ _compute_measure_stats_t2 failed for {did[:8]}: {exc}")
+
+    return stats
+
+
+def _execute_duckdb_step(duckdb_sql: str, dataset_id: str) -> dict:
+    """
+    Tier 2 counterpart to formulator._execute_pandas_code().
+
+    Executes a DuckDB SQL query against the full Parquet file for dataset_id.
+    Returns the same dict shape as _execute_pandas_code so all downstream
+    ephemeral registration, chart-building, and SSE streaming code is unchanged.
+    """
+    import numpy as _np
+    from tier2_engine import execute_duckdb_query as _t2_exec
+
+    try:
+        print(f"🦆 _execute_duckdb_step: {duckdb_sql[:120]}{'...' if len(duckdb_sql) > 120 else ''}")
+        result_df = _t2_exec(dataset_id, duckdb_sql)
+    except Exception as exc:
+        print(f"❌ _execute_duckdb_step failed: {exc}")
+        return {
+            "success":        False,
+            "result_type":    "text",
+            "result_data":    [],
+            "result_columns": [],
+            "answer":         str(exc),
+        }
+
+    if result_df is None or result_df.empty:
+        return {
+            "success":        False,
+            "result_type":    "text",
+            "result_data":    [],
+            "result_columns": [],
+            "answer":         "Query returned no results.",
+        }
+
+    cleaned = (
+        result_df
+        .replace([_np.inf, -_np.inf], _np.nan)
+        .where(pd.notnull(result_df), None)
+    )
+    return {
+        "success":        True,
+        "result_type":    "table",
+        "result_data":    cleaned.to_dict(orient="records"),
+        "result_columns": list(result_df.columns),
+        "result_df":      result_df,
+    }
 
 
 def _derive_insight_from_results(
@@ -6223,8 +7380,8 @@ async def agent_stream(request: AgentQueryRequest):
             else:
                 history = []
 
-            # Validate
-            if request.dataset_id not in DATASETS:
+            # Validate — accept both Tier 1 (DATASETS) and Tier 2 (DUCKDB_STORES)
+            if request.dataset_id not in DATASETS and request.dataset_id not in DUCKDB_STORES:
                 yield f"event: error\ndata: {json.dumps({'error': 'Dataset not found'})}\n\n"
                 return
             if not request.api_key:
@@ -6235,12 +7392,117 @@ async def agent_stream(request: AgentQueryRequest):
             if not dataset_metadata.get('success'):
                 dataset_metadata = None
 
+            # Resolve storage tier authoritatively (metadata may not yet have it)
+            stream_storage_tier = DATASET_METADATA.get(request.dataset_id, {}).get("storage_tier")
+            if stream_storage_tier is None and request.dataset_id in DUCKDB_STORES:
+                stream_storage_tier = "duckdb"
+
             formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
 
             effective_mode = request.mode
             effective_analysis_type = request.analysis_type or "detailed"
 
-            # ---- ASK MODE: stream the analysis response ----
+            # ---- TIER 2 PATH: DuckDB SQL (both ask and canvas modes) ----
+            if stream_storage_tier == "duckdb":
+                print("🦆 agent-stream TIER 2: routing through DuckDB SQL engine")
+                t2_meta = DATASET_METADATA.get(request.dataset_id, {})
+                t2_schema = t2_meta.get("columns", [])
+                t2_row_count = t2_meta.get("row_count", 0)
+
+                # ── Chart-intent path: emit create_chart so canvas renders a chart ──
+                if effective_mode != "ask" and _is_chart_intent(request.user_query):
+                    print("📊 agent-stream TIER 2: chart intent detected — extracting chart spec")
+                    yield f"event: token\ndata: {json.dumps({'text': '📊 Preparing chart for large dataset...'})}\n\n"
+                    await asyncio.sleep(0)
+                    chart_spec = formulator.extract_chart_spec(request.user_query, t2_schema)
+                    if chart_spec.get("dimensions") and chart_spec.get("measures"):
+                        print(f"📊 TIER 2 chart spec: {chart_spec}")
+                        canvas_summary = _build_slim_canvas_summary(request.canvas_state)
+                        history.extend([
+                            {"role": "user",      "content": request.user_query, "canvas_summary": canvas_summary, "mode": effective_mode},
+                            {"role": "assistant",  "content": f"Creating chart: {chart_spec}", "actions_summary": "create_chart", "mode": effective_mode},
+                        ])
+                        if len(history) > CONVERSATION_MAX_TURNS * 2:
+                            history = history[-(CONVERSATION_MAX_TURNS * 2):]
+                        CONVERSATION_STORE[session_id] = history
+                        chart_action = {
+                            "type": "create_chart",
+                            "dataset_id": request.dataset_id,
+                            "dimensions": chart_spec["dimensions"],
+                            "measures": chart_spec["measures"],
+                            "agg": chart_spec.get("agg", "sum"),
+                            "chartType": chart_spec.get("chart_type", "bar"),
+                            "position": "center",
+                            "reasoning": f"Tier 2 DuckDB chart: {chart_spec}",
+                        }
+                        yield f"event: actions\ndata: {json.dumps({'actions': [chart_action], 'reasoning': 'Tier 2: chart intent — emitting create_chart'})}\n\n"
+                        yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
+                        return
+                    else:
+                        print("⚠️ agent-stream TIER 2: chart spec extraction failed, falling back to DuckDB text answer")
+
+                yield f"event: token\ndata: {json.dumps({'text': '🦆 Querying large dataset with DuckDB...'})}\n\n"
+                await asyncio.sleep(0)
+
+                sql, sql_token_usage = formulator.generate_duckdb_sql(
+                    user_query=request.user_query,
+                    schema=t2_schema,
+                    view_name="df",
+                    row_count=t2_row_count,
+                )
+                print(f"🔍 Generated DuckDB SQL:\n{sql}")
+
+                ai_result = formulator._execute_via_duckdb(
+                    dataset_id=request.dataset_id,
+                    sql=sql,
+                    user_query=request.user_query,
+                    row_count=t2_row_count,
+                )
+                ai_result["token_usage"] = sql_token_usage
+
+                answer = ai_result.get("answer", "")
+                chunk_size = 200
+                for i in range(0, len(answer), chunk_size):
+                    yield f"event: token\ndata: {json.dumps({'text': answer[i:i+chunk_size]})}\n\n"
+                    await asyncio.sleep(0.02)
+
+                import uuid as _uuid2
+                result_df = ai_result.pop("result_df", None)
+                ephemeral_id = None
+                if result_df is not None and not result_df.empty:
+                    ephemeral_id = str(_uuid2.uuid4())
+                    DATASETS[ephemeral_id] = result_df
+
+                canvas_summary = _build_slim_canvas_summary(request.canvas_state)
+                history.extend([
+                    {"role": "user",      "content": request.user_query,         "canvas_summary": canvas_summary, "mode": effective_mode},
+                    {"role": "assistant", "content": ai_result.get("answer", ""), "actions_summary": "duckdb query", "mode": effective_mode},
+                ])
+                if len(history) > CONVERSATION_MAX_TURNS * 2:
+                    history = history[-(CONVERSATION_MAX_TURNS * 2):]
+                CONVERSATION_STORE[session_id] = history
+
+                ask_result = {
+                    "mode": "ask",
+                    "query": request.user_query,
+                    "answer": answer,
+                    "raw_analysis": answer,
+                    "is_refined": False,
+                    "python_code": sql,
+                    "tabular_data": ai_result.get("tabular_data", []),
+                    "has_table": ai_result.get("has_table", False),
+                    "success": ai_result.get("success", True),
+                    "result_type": ai_result.get("result_type", "text"),
+                    "result_data": ai_result.get("result_data"),
+                    "result_columns": ai_result.get("result_columns"),
+                    "ephemeral_dataset_id": ephemeral_id,
+                    "merge_info": None,
+                }
+                yield f"event: actions\ndata: {json.dumps({'actions': [{'type': 'ai_query', 'query': request.user_query, 'position': 'center', 'reasoning': 'Tier 2 DuckDB'}], 'reasoning': 'Tier 2: DuckDB SQL on Parquet', 'ask_mode_result': ask_result})}\n\n"
+                yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
+                return
+
+            # ---- ASK MODE: stream the analysis response (Tier 1 pandas) ----
             if effective_mode == "ask":
                 skip_refinement = effective_analysis_type == "raw"
                 dataset = DATASETS[request.dataset_id]
@@ -6292,7 +7554,7 @@ async def agent_stream(request: AgentQueryRequest):
                 }
 
                 yield f"event: actions\ndata: {json.dumps({'actions': [{'type': 'ai_query', 'query': request.user_query, 'position': 'center', 'reasoning': 'Ask mode'}], 'reasoning': 'Direct analysis', 'ask_mode_result': ask_result})}\n\n"
-                yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': ai_result.get('token_usage', {})})}\n\n"
+                yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
                 return
 
             # ---- CANVAS MODE: stream reasoning then actions ----
@@ -6309,6 +7571,15 @@ async def agent_stream(request: AgentQueryRequest):
                     lines.append(f"  [{role}]: {turn.get('content', '')}")
                 history_context = "\n📜 RECENT HISTORY:\n" + "\n".join(lines) + "\n"
 
+            # Merge Tier 2 schema stubs into all_datasets so the planner has
+            # column context for DuckDB-backed datasets.
+            _t2_stubs_stream: Dict[str, Any] = {}
+            for _did_s, _path_s in DUCKDB_STORES.items():
+                _meta_s = DATASET_METADATA.get(_did_s, {})
+                _cols_s = _meta_s.get("columns") or tier2_engine.get_parquet_schema(_did_s) or []
+                _t2_stubs_stream[_did_s] = pd.DataFrame(columns=[c["name"] for c in _cols_s])
+            _merged_datasets_stream = {**DATASETS, **_t2_stubs_stream}
+
             result = formulator.generate_agent_actions(
                 query=request.user_query,
                 canvas_state=request.canvas_state,
@@ -6317,7 +7588,7 @@ async def agent_stream(request: AgentQueryRequest):
                 mode=effective_mode,
                 conversation_history=history,
                 confirmed_relationships=request.confirmed_relationships,
-                all_datasets=DATASETS,
+                all_datasets=_merged_datasets_stream,
                 schema_id=request.schema_id,
             )
 
@@ -6353,7 +7624,7 @@ async def agent_stream(request: AgentQueryRequest):
                 actions_payload['merged_dataset_id'] = result['merged_dataset_id']
                 actions_payload['merge_info'] = result.get('merge_info')
             yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
-            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': result.get('token_usage', {})})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
 
         except Exception as e:
             import traceback
@@ -6376,6 +7647,302 @@ async def agent_stream(request: AgentQueryRequest):
 # Single-LLM-call objective decomposer → pandas execution → dashboard
 # =============================================================================
 
+async def _unified_agent_t2(
+    request: "AgentQueryRequest",
+    dataset_id: str,
+) -> "AsyncGenerator[str, None]":
+    """
+    Tier 2 implementation of /unified-agent.
+    Uses SQL-native planning (unify_and_analyse_t2 / generate_analysis_path_t2)
+    and _execute_duckdb_step() for full-Parquet execution.
+    Emits the same SSE events (create_dashboard / create_analysis_path) as Tier 1.
+    """
+    import uuid as _uuid2
+
+    session_id = request.session_id or str(_uuid2.uuid4())
+
+    if not request.api_key:
+        yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
+        return
+
+    yield f"event: token\ndata: {json.dumps({'text': '✦ Reading your data...'})}\n\n"
+    await asyncio.sleep(0)
+
+    meta_cols = (
+        DATASET_METADATA.get(dataset_id, {}).get("columns")
+        or tier2_engine.get_parquet_schema(dataset_id)
+        or []
+    )
+    stub_df      = pd.DataFrame(columns=[c["name"] for c in meta_cols if isinstance(c, dict)])
+    schema       = build_schema_context([dataset_id], {dataset_id: stub_df}, DATASET_METADATA, DATASET_RELATIONSHIPS)
+    measure_stats = _compute_measure_stats_t2([dataset_id])
+
+    formulator = GeminiDataFormulator(
+        api_key=request.api_key, model=request.model, gemma_model=request.gemma_model
+    )
+
+    # Sub-router: causal vs. dashboard (same logic as Tier 1)
+    _CAUSAL_SIGNALS = [
+        "why is", "why are", "why has", "why did", "why have",
+        "what is causing", "what caused", "what's causing",
+        "root cause", "diagnose", "investigate", "dropping",
+        "declining", "what drove", "what is driving the",
+    ]
+    query_lower       = request.user_query.lower()
+    caller_sub_intent = getattr(request, "sub_intent", None)
+    if caller_sub_intent == "causal":
+        is_causal = True
+    elif caller_sub_intent == "dashboard":
+        is_causal = False
+    elif any(sig in query_lower for sig in _CAUSAL_SIGNALS):
+        is_causal = True
+    else:
+        try:
+            sub_raw, _ = formulator.run_gemini_with_usage(
+                f'Is this query asking to investigate WHY something is happening (causal), '
+                f'or to get an overview/dashboard (overview)?\n'
+                f'Query: "{request.user_query}"\n'
+                f'Reply with ONLY one word: causal or overview',
+                operation="Query Classification",
+            )
+            is_causal = "causal" in sub_raw.lower()
+        except Exception:
+            is_causal = False
+
+    # ── Causal path ───────────────────────────────────────────────────────────
+    if is_causal:
+        yield f"event: token\ndata: {json.dumps({'text': '✦ Detected causal question — building investigation path...'})}\n\n"
+        await asyncio.sleep(0)
+
+        path_result = formulator.generate_analysis_path_t2(
+            query=request.user_query,
+            schema_context=schema,
+            dataset_metadata=DATASET_METADATA,
+            measure_stats=measure_stats,
+            schema_columns=meta_cols,
+            dataset_id=dataset_id,
+        )
+
+        if not path_result:
+            yield f"event: error\ndata: {json.dumps({'error': 'Analysis path planning failed.'})}\n\n"
+            return
+
+        token_usage = path_result.get("token_usage", {})
+        narrative   = path_result.get("narrative", request.user_query)
+        steps_plan  = path_result.get("analysis_path", [])
+
+        yield f"event: token\ndata: {json.dumps({'text': f'✦ Running {len(steps_plan)} investigation steps...'})}\n\n"
+        await asyncio.sleep(0)
+
+        rendered_steps = []
+        for step in steps_plan:
+            step_type  = step.get("step_type", "insight_note")
+            step_id    = step.get("step_id", len(rendered_steps) + 1)
+            title      = step.get("title", f"Step {step_id}")
+            duckdb_sql = step.get("duckdb_sql", "")
+
+            if step_type == "metric_summary":
+                rendered_steps.append({
+                    "step_id":       step_id, "step_type": "metric_summary", "title": title,
+                    "kpi_value":     step.get("kpi_value", 0),
+                    "kpi_formatted": step.get("kpi_formatted", str(step.get("kpi_value", 0))),
+                    "kpi_delta":     step.get("kpi_delta", None),
+                })
+                yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                await asyncio.sleep(0)
+
+            elif step_type in ("dimension_breakdown", "time_comparison", "driver_analysis"):
+                if not duckdb_sql:
+                    continue
+                exec_result  = _execute_duckdb_step(duckdb_sql, dataset_id)
+                exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+                if exec_success:
+                    rd    = exec_result.get("result_data", [])
+                    rc    = exec_result.get("result_columns") or (list(rd[0].keys()) if rd else [])
+                    ds_id = str(uuid.uuid4())
+                    rdf   = pd.DataFrame(rd, columns=rc)
+                    DATASETS[ds_id] = rdf
+                    DATASET_METADATA[ds_id] = {
+                        "filename": f"path_{ds_id[:8]}", "dataset_name": title[:60],
+                        "dataset_summary": title,
+                        "columns": [{"name": c, "type": _infer_col_type(c, rdf, {}), "description": ""} for c in rdf.columns],
+                        "is_ephemeral": True, "success": True,
+                    }
+                    x_col    = step.get("x_column", "")
+                    y_col    = step.get("y_column", "")
+                    actual_x = x_col if x_col in rdf.columns else (rdf.columns[0] if len(rdf.columns) > 0 else x_col)
+                    actual_y = y_col if y_col in rdf.columns else (rdf.columns[1] if len(rdf.columns) > 1 else y_col)
+                    rendered_steps.append({
+                        "step_id": step_id, "step_type": step_type, "title": title,
+                        "chart_type": step.get("chart_type", "bar"),
+                        "datasetId": ds_id, "dimensions": [actual_x], "measures": [actual_y],
+                    })
+                    yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                else:
+                    rendered_steps.append({
+                        "step_id": step_id, "step_type": "insight_note", "title": title,
+                        "content": f"Could not compute: {title}.",
+                    })
+                    yield f"event: token\ndata: {json.dumps({'text': f' ⚠ {title} (fallback)'})}\n\n"
+                await asyncio.sleep(0)
+
+            elif step_type == "insight_note":
+                rendered_steps.append({
+                    "step_id": step_id, "step_type": "insight_note",
+                    "title": title, "content": step.get("content", ""),
+                })
+                yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                await asyncio.sleep(0)
+
+        if not rendered_steps:
+            yield f"event: error\ndata: {json.dumps({'error': 'No steps produced renderable output.'})}\n\n"
+            return
+
+        actions_payload = {
+            "actions": [{
+                "type":      "create_analysis_path",
+                "narrative": narrative,
+                "steps":     rendered_steps,
+                "reasoning": path_result.get("reasoning", ""),
+            }],
+            "reasoning": narrative,
+        }
+        yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
+        yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
+        return
+
+    # ── Dashboard path ────────────────────────────────────────────────────────
+    yield f"event: token\ndata: {json.dumps({'text': '✦ Planning your analysis...'})}\n\n"
+    await asyncio.sleep(0)
+
+    result = formulator.unify_and_analyse_t2(
+        objective=request.user_query,
+        schema_context=schema,
+        dataset_metadata=DATASET_METADATA,
+        measure_stats=measure_stats,
+        schema_columns=meta_cols,
+        dataset_id=dataset_id,
+    )
+
+    if not result:
+        yield f"event: error\ndata: {json.dumps({'error': 'Analysis planning failed. Try rephrasing your objective.'})}\n\n"
+        return
+
+    token_usage = result.get("token_usage", {})
+    analyses    = result.get("analyses", [])
+
+    yield f"event: token\ndata: {json.dumps({'text': f'✦ Running {len(analyses)} analyses...'})}\n\n"
+    await asyncio.sleep(0)
+
+    dashboard_elements = []
+    analyses_detail    = []
+
+    for i, analysis in enumerate(analyses):
+        duckdb_sql = analysis.get("duckdb_sql", "")
+        q_label    = analysis.get("question", f"Analysis {i+1}")
+        insight    = analysis.get("insight_text", "")
+        dims       = analysis.get("dimensions", [])
+        measures   = analysis.get("measures", [])
+        chart_t    = analysis.get("chart_type", "bar")
+
+        if not duckdb_sql:
+            analyses_detail.append({
+                "question": q_label, "insight": insight,
+                "python_code": "", "chart_type": chart_t, "success": False,
+            })
+            continue
+
+        exec_result  = _execute_duckdb_step(duckdb_sql, dataset_id)
+        exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+
+        grounded_insight = insight
+        if exec_success:
+            result_data = exec_result.get("result_data", [])
+            if result_data:
+                top_row      = result_data[0]
+                data_summary = ", ".join(f"{k}={v}" for k, v in list(top_row.items())[:3])
+                grounded_insight = f"{insight} (Top result: {data_summary})" if insight else data_summary
+
+        if exec_success:
+            result_data = exec_result.get("result_data", [])
+            result_cols = exec_result.get("result_columns") or (list(result_data[0].keys()) if result_data else dims + measures)
+
+            ds_id     = str(uuid.uuid4())
+            result_df = pd.DataFrame(result_data, columns=result_cols)
+            DATASETS[ds_id] = result_df
+            DATASET_METADATA[ds_id] = {
+                "filename":        f"unified_{ds_id[:8]}",
+                "dataset_name":    q_label[:60],
+                "dataset_summary": q_label,
+                "columns": [{"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""} for c in result_df.columns],
+                "is_ephemeral": True,
+                "success":      True,
+            }
+
+            actual_dims = [c for c in dims if c in result_df.columns] or ([result_df.columns[0]] if len(result_df.columns) > 0 else dims)
+            actual_meas = [c for c in measures if c in result_df.columns] or ([result_df.columns[1]] if len(result_df.columns) > 1 else measures)
+
+            dashboard_elements.append({
+                "type":       "chart",
+                "dimensions": actual_dims,
+                "measures":   actual_meas,
+                "chartType":  chart_t,
+                "datasetId":  ds_id,
+                "reasoning":  grounded_insight or q_label,
+                "agg":        "sum",
+            })
+
+        if grounded_insight:
+            dashboard_elements.append({
+                "type":      "insight",
+                "text":      f"**{q_label}**\n{grounded_insight}",
+                "reasoning": grounded_insight or q_label,
+            })
+
+        analyses_detail.append({
+            "question":    q_label,
+            "insight":     grounded_insight,
+            "python_code": duckdb_sql,
+            "chart_type":  chart_t,
+            "success":     exec_success,
+        })
+
+        yield f"event: token\ndata: {json.dumps({'text': f' ✓ {q_label[:50]}'})}\n\n"
+        await asyncio.sleep(0)
+
+    kpi_elements = []
+    for kpi in result.get("kpis", []):
+        kpi_elements.append({
+            "type":            "kpi",
+            "query":           kpi.get("label", "Metric"),
+            "value":           kpi.get("value", 0),
+            "formatted_value": kpi.get("formatted", str(kpi.get("value", 0))),
+            "reasoning":       kpi.get("label", "Key metric"),
+        })
+    dashboard_elements = kpi_elements + dashboard_elements
+
+    if not dashboard_elements:
+        yield f"event: error\ndata: {json.dumps({'error': 'No analyses produced chart-ready data. Try a more specific objective.'})}\n\n"
+        return
+
+    actions_payload = {
+        "actions": [{
+            "type":            "create_dashboard",
+            "dashboardType":   "unified",
+            "layoutStrategy":  result.get("layout", "kpi-dashboard"),
+            "elements":        dashboard_elements,
+            "reasoning":       result.get("objective_summary", request.user_query),
+            "analyses_detail": analyses_detail,
+            "includeInsights": False,
+        }],
+        "reasoning":  result.get("objective_summary", request.user_query),
+        "merge_info": None,
+    }
+
+    yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
+    yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
+
+
 @app.post("/unified-agent")
 async def unified_agent(request: AgentQueryRequest):
     """
@@ -6390,6 +7957,17 @@ async def unified_agent(request: AgentQueryRequest):
     import uuid as _uuid
 
     async def event_stream() -> AsyncGenerator[str, None]:
+        # ── Tier 2 early branch ───────────────────────────────────────────────
+        _ua_hinted = request.dataset_id
+        if (
+            _ua_hinted
+            and _ua_hinted in DUCKDB_STORES
+            and not DATASET_METADATA.get(_ua_hinted, {}).get("is_ephemeral", False)
+        ):
+            async for chunk in _unified_agent_t2(request, _ua_hinted):
+                yield chunk
+            return
+
         try:
             session_id = request.session_id or str(_uuid.uuid4())
 
@@ -6397,12 +7975,22 @@ async def unified_agent(request: AgentQueryRequest):
                 yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
                 return
 
-            # ── 1. Resolve scope datasets ─────────────────────────────────────
-            scope_ids = [
-                did for did in DATASETS
-                if did not in MERGED_DATASETS
-                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
-            ]
+            # ── 1. Resolve scope datasets (Tier 1 only) ───────────────────────
+            # Pin to the active dataset when the frontend sends a valid dataset_id.
+            # Without this, the scope includes every loaded dataset and scope_ids[0]
+            # (insertion order) becomes the primary — which may be a stale dataset.
+            _hinted_id = request.dataset_id
+            if _hinted_id and (
+                _hinted_id in DATASETS
+            ) and not DATASET_METADATA.get(_hinted_id, {}).get("is_ephemeral", False):
+                scope_ids = [_hinted_id]
+                print(f"✦ unified-agent T1: pinned scope to dataset_id={_hinted_id[:8]}")
+            else:
+                scope_ids = [
+                    did for did in DATASETS
+                    if did not in MERGED_DATASETS
+                    and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+                ]
             if not scope_ids:
                 yield f"event: error\ndata: {json.dumps({'error': 'No datasets loaded. Upload CSV files first.'})}\n\n"
                 return
@@ -6416,8 +8004,6 @@ async def unified_agent(request: AgentQueryRequest):
 
             # ── 3. Pre-compute the BFS join NOW so the LLM sees the real column
             #       names that will exist in `df` at code-execution time.
-            #       Doing this before the LLM call is the key fix for pandas
-            #       KeyErrors caused by join-suffix column name mismatches.
             all_rels = [
                 r for r in DATASET_RELATIONSHIPS
                 if r.get("dataset_a_id") in scope_ids
@@ -6426,16 +8012,16 @@ async def unified_agent(request: AgentQueryRequest):
             ]
 
             if len(scope_ids) == 1 or not all_rels:
-                working_df   = DATASETS[scope_ids[0]]
-                join_desc    = "single table — no join"
-                needed_ids   = scope_ids
+                _ua_primary = scope_ids[0]
+                working_df = DATASETS[_ua_primary]
+                join_desc  = "single table — no join"
+                needed_ids = scope_ids
             else:
                 primary_id   = find_primary_dataset(all_rels, DATASETS) or scope_ids[0]
                 merged_df, join_desc = build_merged_dataset(primary_id, all_rels, DATASETS)
-                working_df   = merged_df if merged_df is not None else DATASETS[primary_id]
-                needed_ids   = scope_ids  # all scope datasets used; refined below if LLM narrows
+                working_df   = merged_df if merged_df is not None else DATASETS.get(primary_id, pd.DataFrame())
+                needed_ids   = scope_ids
 
-            # Actual column names in the merged DataFrame — passed to the LLM prompt
             merged_columns = list(working_df.columns)
 
             # ── 3b. Level 2 sub-router: dashboard vs. analysis_path ───────────
@@ -6578,7 +8164,7 @@ async def unified_agent(request: AgentQueryRequest):
                     "reasoning": narrative,
                 }
                 yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
-                yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+                yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
                 return
 
             yield f"event: token\ndata: {json.dumps({'text': '✦ Planning your analysis...'})}\n\n"
@@ -6650,7 +8236,7 @@ async def unified_agent(request: AgentQueryRequest):
                     })
                     continue
 
-                exec_result = formulator._execute_pandas_code(q_code, working_df, q_label)
+                exec_result  = formulator._execute_pandas_code(q_code, working_df, q_label)
                 exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
 
                 # Ground the insight text with actual top-result values (no extra LLM call)
@@ -6751,7 +8337,7 @@ async def unified_agent(request: AgentQueryRequest):
             }
 
             yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
-            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
 
         except Exception as e:
             import traceback
@@ -6773,6 +8359,235 @@ async def unified_agent(request: AgentQueryRequest):
 # Analysis Path — causal investigation path from a single question
 # =============================================================================
 
+async def _analysis_path_t2(
+    request: "AgentQueryRequest",
+    dataset_id: str,
+) -> "AsyncGenerator[str, None]":
+    """
+    Tier 2 implementation of /analysis-path.
+    Uses generate_analysis_path_t2() (SQL-native planning) and
+    _execute_duckdb_step() (full-Parquet execution) instead of pandas.
+    Emits the same SSE events as the Tier 1 path.
+    """
+    import uuid as _uuid2
+
+    session_id = request.session_id or str(_uuid2.uuid4())
+
+    if not request.api_key:
+        yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
+        return
+
+    yield f"event: token\ndata: {json.dumps({'text': '✦ Reading your data...'})}\n\n"
+    await asyncio.sleep(0)
+
+    meta_cols = (
+        DATASET_METADATA.get(dataset_id, {}).get("columns")
+        or tier2_engine.get_parquet_schema(dataset_id)
+        or []
+    )
+    row_count = DATASET_METADATA.get(dataset_id, {}).get("row_count", 0)
+
+    # Build schema context using a zero-row stub so build_schema_context sees columns
+    stub_df  = pd.DataFrame(columns=[c["name"] for c in meta_cols if isinstance(c, dict)])
+    schema   = build_schema_context([dataset_id], {dataset_id: stub_df}, DATASET_METADATA, DATASET_RELATIONSHIPS)
+    measure_stats = _compute_measure_stats_t2([dataset_id])
+
+    flow_type = (request.flow_type or "correlation").lower()
+    _flow_labels = {
+        "correlation": "Correlation Analysis",
+        "trend":       "Trend & Seasonality",
+        "pareto":      "Pareto / Segmentation",
+    }
+    flow_label = _flow_labels.get(flow_type, "Analysis Path")
+
+    yield f"event: token\ndata: {json.dumps({'text': f'✦ Planning {flow_label}...'})}\n\n"
+    await asyncio.sleep(0)
+
+    formulator = GeminiDataFormulator(
+        api_key=request.api_key, model=request.model, gemma_model=request.gemma_model
+    )
+    path_result = formulator.generate_analysis_path_t2(
+        query=request.user_query,
+        schema_context=schema,
+        dataset_metadata=DATASET_METADATA,
+        measure_stats=measure_stats,
+        schema_columns=meta_cols,
+        dataset_id=dataset_id,
+        flow_type=flow_type,
+    )
+
+    if not path_result:
+        yield f"event: error\ndata: {json.dumps({'error': 'Analysis path planning failed. Try rephrasing your question.'})}\n\n"
+        return
+
+    token_usage = path_result.get("token_usage", {})
+    narrative   = path_result.get("narrative", request.user_query)
+    steps_plan  = path_result.get("analysis_path", [])
+
+    yield f"event: token\ndata: {json.dumps({'text': f'✦ Running {flow_label} — {len(steps_plan)} steps...'})}\n\n"
+    await asyncio.sleep(0)
+
+    rendered_steps    = []
+    pareto_bar_result = None  # stores aggregated result_df from step 2 for Pareto step 3
+
+    for step in steps_plan:
+        step_type = step.get("step_type", "insight_note")
+        step_id   = step.get("step_id", len(rendered_steps) + 1)
+        title     = step.get("title", f"Step {step_id}")
+        duckdb_sql = step.get("duckdb_sql", "")
+
+        if step_type == "metric_summary":
+            rendered_steps.append({
+                "step_id":       step_id,
+                "step_type":     "metric_summary",
+                "title":         title,
+                "kpi_value":     step.get("kpi_value", 0),
+                "kpi_formatted": step.get("kpi_formatted", str(step.get("kpi_value", 0))),
+                "kpi_delta":     step.get("kpi_delta", None),
+            })
+            yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+            await asyncio.sleep(0)
+
+        elif step_type in ("dimension_breakdown", "time_comparison", "driver_analysis"):
+            # Pareto Step 3 short-circuit: compute cumulative % from step 2's aggregated result
+            _pareto_override_done = False
+            if (
+                flow_type == "pareto"
+                and step_type == "dimension_breakdown"
+                and step.get("y_column") == "cumulative_pct"
+                and pareto_bar_result is not None
+            ):
+                try:
+                    _dim, _met, _agg_df = pareto_bar_result
+                    _g = _agg_df.sort_values(_met, ascending=False).reset_index(drop=True)
+                    _total = float(_g[_met].sum())
+                    _g["cumulative_pct"] = (_g[_met].cumsum() / _total * 100).round(2)
+                    result_df = _g[[_dim, "cumulative_pct"]].copy()
+                    ds_id = str(uuid.uuid4())
+                    DATASETS[ds_id] = result_df
+                    DATASET_METADATA[ds_id] = {
+                        "filename":        f"path_{ds_id[:8]}",
+                        "dataset_name":    title[:60],
+                        "dataset_summary": title,
+                        "columns":         [{"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""} for c in result_df.columns],
+                        "is_ephemeral":    True,
+                        "success":         True,
+                    }
+                    rendered_steps.append({
+                        "step_id":    step_id,
+                        "step_type":  step_type,
+                        "title":      title,
+                        "chart_type": "line",
+                        "datasetId":  ds_id,
+                        "dimensions": [_dim],
+                        "measures":   ["cumulative_pct"],
+                    })
+                    yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                    _pareto_override_done = True
+                except Exception as _pe:
+                    print(f"⚠️ Pareto Step 3 T2 deterministic compute failed ({_pe}); falling back to SQL")
+                await asyncio.sleep(0)
+
+            if _pareto_override_done:
+                continue
+
+            if not duckdb_sql:
+                rendered_steps.append({
+                    "step_id":   step_id,
+                    "step_type": "insight_note",
+                    "title":     f"⚠ {title} — No SQL",
+                    "content":   f"No SQL was generated for this step.",
+                })
+                continue
+
+            exec_result  = _execute_duckdb_step(duckdb_sql, dataset_id)
+            exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+
+            if exec_success:
+                result_data = exec_result.get("result_data", [])
+                result_cols = exec_result.get("result_columns") or (list(result_data[0].keys()) if result_data else [])
+
+                ds_id     = str(uuid.uuid4())
+                result_df = pd.DataFrame(result_data, columns=result_cols)
+                DATASETS[ds_id] = result_df
+                DATASET_METADATA[ds_id] = {
+                    "filename":        f"path_{ds_id[:8]}",
+                    "dataset_name":    title[:60],
+                    "dataset_summary": title,
+                    "columns":         [{"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""} for c in result_df.columns],
+                    "is_ephemeral":    True,
+                    "success":         True,
+                }
+
+                x_col    = step.get("x_column", "")
+                y_col    = step.get("y_column", "")
+                actual_x = x_col if x_col in result_df.columns else (result_df.columns[0] if len(result_df.columns) > 0 else x_col)
+                actual_y = y_col if y_col in result_df.columns else (result_df.columns[1] if len(result_df.columns) > 1 else y_col)
+
+                # Capture Pareto bar chart for Step 3 cumulative computation
+                if flow_type == "pareto" and pareto_bar_result is None:
+                    pareto_bar_result = (actual_x, actual_y, result_df.copy())
+
+                rendered_steps.append({
+                    "step_id":    step_id,
+                    "step_type":  step_type,
+                    "title":      title,
+                    "chart_type": step.get("chart_type", "bar"),
+                    "datasetId":  ds_id,
+                    "dimensions": [actual_x],
+                    "measures":   [actual_y],
+                })
+                yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+            else:
+                error_msg = exec_result.get("answer", "unknown error")
+                rendered_steps.append({
+                    "step_id":   step_id,
+                    "step_type": "insight_note",
+                    "title":     f"⚠ {title} — Computation Failed",
+                    "content":   f"Could not compute **{title}**.\n\nError: {str(error_msg)[:400]}",
+                })
+                yield f"event: token\ndata: {json.dumps({'text': f' ⚠ {title} (failed)'})}\n\n"
+            await asyncio.sleep(0)
+
+        elif step_type == "insight_note":
+            rendered_steps.append({
+                "step_id":   step_id,
+                "step_type": "insight_note",
+                "title":     title,
+                "content":   step.get("content", ""),
+            })
+            yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+            await asyncio.sleep(0)
+
+    if not rendered_steps:
+        yield f"event: error\ndata: {json.dumps({'error': 'No steps produced renderable output.'})}\n\n"
+        return
+
+    if flow_type in ("trend", "pareto"):
+        derived = _derive_insight_from_results(
+            rendered_steps, flow_type,
+            user_query=request.user_query,
+            formulator=formulator,
+        )
+        if derived:
+            for rs in rendered_steps:
+                if rs.get("step_type") == "insight_note":
+                    rs["content"] = derived
+                    break
+
+    actions_payload = {
+        "actions": [{
+            "type":      "create_analysis_path",
+            "narrative": narrative,
+            "steps":     rendered_steps,
+            "reasoning": path_result.get("reasoning", ""),
+        }],
+        "reasoning": narrative,
+    }
+    yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
+    yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
+
+
 @app.post("/analysis-path")
 async def analysis_path(request: AgentQueryRequest):
     """
@@ -6788,6 +8603,17 @@ async def analysis_path(request: AgentQueryRequest):
     import uuid as _uuid
 
     async def event_stream() -> AsyncGenerator[str, None]:
+        # ── Tier 2 early branch ───────────────────────────────────────────────
+        _ap_hinted = request.dataset_id
+        if (
+            _ap_hinted
+            and _ap_hinted in DUCKDB_STORES
+            and not DATASET_METADATA.get(_ap_hinted, {}).get("is_ephemeral", False)
+        ):
+            async for chunk in _analysis_path_t2(request, _ap_hinted):
+                yield chunk
+            return
+
         try:
             session_id = request.session_id or str(_uuid.uuid4())
 
@@ -6795,12 +8621,20 @@ async def analysis_path(request: AgentQueryRequest):
                 yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
                 return
 
-            # ── 1. Resolve scope datasets (same as /unified-agent) ────────────
-            scope_ids = [
-                did for did in DATASETS
-                if did not in MERGED_DATASETS
-                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
-            ]
+            # ── 1. Resolve scope datasets (Tier 1 only) ───────────────────────
+            # Pin to the active dataset when the frontend sends a valid dataset_id.
+            _ap_hinted_id = request.dataset_id
+            if _ap_hinted_id and (
+                _ap_hinted_id in DATASETS
+            ) and not DATASET_METADATA.get(_ap_hinted_id, {}).get("is_ephemeral", False):
+                scope_ids = [_ap_hinted_id]
+                print(f"✦ analysis-path T1: pinned scope to dataset_id={_ap_hinted_id[:8]}")
+            else:
+                scope_ids = [
+                    did for did in DATASETS
+                    if did not in MERGED_DATASETS
+                    and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+                ]
             if not scope_ids:
                 yield f"event: error\ndata: {json.dumps({'error': 'No datasets loaded. Upload CSV files first.'})}\n\n"
                 return
@@ -6808,8 +8642,8 @@ async def analysis_path(request: AgentQueryRequest):
             yield f"event: token\ndata: {json.dumps({'text': '✦ Reading your data...'})}\n\n"
             await asyncio.sleep(0)
 
-            # ── 2. Build schema + stats + pre-join (same as /unified-agent) ───
-            schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
+            # ── 2. Build schema + stats + pre-join ────────────────────────────
+            schema        = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
             measure_stats = _compute_measure_stats(scope_ids)
 
             all_rels = [
@@ -6824,7 +8658,7 @@ async def analysis_path(request: AgentQueryRequest):
             else:
                 primary_id = find_primary_dataset(all_rels, DATASETS) or scope_ids[0]
                 merged_df, _ = build_merged_dataset(primary_id, all_rels, DATASETS)
-                working_df = merged_df if merged_df is not None else DATASETS[primary_id]
+                working_df = merged_df if merged_df is not None else DATASETS.get(primary_id, pd.DataFrame())
 
             merged_columns = list(working_df.columns)
 
@@ -6944,7 +8778,7 @@ async def analysis_path(request: AgentQueryRequest):
                     if _pareto_override_done:
                         continue
 
-                    exec_result = formulator._execute_pandas_code(pandas_code, working_df, title)
+                    exec_result  = formulator._execute_pandas_code(pandas_code, working_df, title)
                     exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
 
                     if exec_success:
@@ -7045,7 +8879,7 @@ async def analysis_path(request: AgentQueryRequest):
             }
 
             yield f"event: actions\ndata: {json.dumps(actions_payload)}\n\n"
-            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
 
         except Exception as e:
             import traceback
@@ -7067,6 +8901,251 @@ async def analysis_path(request: AgentQueryRequest):
 # Agentic Analyze — fully autonomous analysis with zero user query
 # =============================================================================
 
+async def _agentic_analyze_t2(
+    request: "AgentQueryRequest",
+    dataset_id: str,
+) -> "AsyncGenerator[str, None]":
+    """
+    Tier 2 implementation of /agentic-analyze.
+    Uses SQL-native planning (unify_and_analyse_t2 / generate_analysis_path_t2)
+    and _execute_duckdb_step() for full-Parquet execution.
+    """
+    import uuid as _uuid2
+
+    session_id = request.session_id or str(_uuid2.uuid4())
+
+    if not request.api_key:
+        yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
+        return
+
+    yield f"event: token\ndata: {json.dumps({'text': '✦ Reading your data...'})}\n\n"
+    await asyncio.sleep(0)
+
+    meta_cols = (
+        DATASET_METADATA.get(dataset_id, {}).get("columns")
+        or tier2_engine.get_parquet_schema(dataset_id)
+        or []
+    )
+    stub_df      = pd.DataFrame(columns=[c["name"] for c in meta_cols if isinstance(c, dict)])
+    schema       = build_schema_context([dataset_id], {dataset_id: stub_df}, DATASET_METADATA, DATASET_RELATIONSHIPS)
+    measure_stats = _compute_measure_stats_t2([dataset_id])
+
+    canvas_state     = request.canvas_state or {}
+    canvas_shapes    = canvas_state.get("shapes", []) if isinstance(canvas_state, dict) else []
+    canvas_shape_count = len(canvas_shapes)
+
+    formulator = GeminiDataFormulator(
+        api_key=request.api_key, model=request.model, gemma_model=request.gemma_model
+    )
+
+    # ── Gemma: generate the objective ─────────────────────────────────────────
+    yield f"event: token\ndata: {json.dumps({'text': '✦ Identifying key metrics and patterns...'})}\n\n"
+    await asyncio.sleep(0)
+
+    agentic_obj = formulator.generate_agentic_objective(
+        schema_context=schema,
+        measure_stats=measure_stats,
+        dataset_metadata=DATASET_METADATA,
+        canvas_shape_count=canvas_shape_count,
+    )
+
+    primary_objective = agentic_obj.get("primary_objective", "Provide a comprehensive data overview")
+    key_metrics       = agentic_obj.get("key_metrics", [])
+    anomaly_question  = agentic_obj.get("anomaly_question")
+    narrative         = agentic_obj.get("narrative", "")
+
+    if narrative:
+        yield f"event: token\ndata: {json.dumps({'text': f'✦ {narrative}'})}\n\n"
+    if key_metrics:
+        metrics_str = ', '.join(key_metrics[:3])
+        yield f"event: token\ndata: {json.dumps({'text': f'✦ Focusing on: {metrics_str}'})}\n\n"
+    await asyncio.sleep(0)
+
+    # ── Dashboard: unify_and_analyse_t2 ───────────────────────────────────────
+    yield f"event: token\ndata: {json.dumps({'text': '✦ Building your dashboard...'})}\n\n"
+    await asyncio.sleep(0)
+
+    result = formulator.unify_and_analyse_t2(
+        objective=primary_objective,
+        schema_context=schema,
+        dataset_metadata=DATASET_METADATA,
+        measure_stats=measure_stats,
+        schema_columns=meta_cols,
+        dataset_id=dataset_id,
+    )
+
+    if not result:
+        yield f"event: error\ndata: {json.dumps({'error': 'Agentic analysis failed to produce a dashboard.'})}\n\n"
+        return
+
+    token_usage        = result.get("token_usage", {})
+    analyses           = result.get("analyses", [])
+    dashboard_elements = []
+    analyses_detail    = []
+
+    for q in analyses:
+        q_label    = q.get("question", "Analysis")
+        duckdb_sql = q.get("duckdb_sql", "")
+        chart_t    = q.get("chart_type", "bar")
+        insight    = q.get("insight_text", "")
+
+        exec_result  = _execute_duckdb_step(duckdb_sql, dataset_id) if duckdb_sql else {}
+        exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
+        grounded_insight = insight
+
+        if exec_success:
+            result_data = exec_result.get("result_data", [])
+            result_cols = exec_result.get("result_columns") or (list(result_data[0].keys()) if result_data else [])
+            ds_id     = str(uuid.uuid4())
+            result_df = pd.DataFrame(result_data, columns=result_cols)
+            DATASETS[ds_id] = result_df
+            DATASET_METADATA[ds_id] = {
+                "filename": f"agentic_{ds_id[:8]}", "dataset_name": q_label[:60],
+                "dataset_summary": q_label,
+                "columns": [{"name": c, "type": _infer_col_type(c, result_df, {}), "description": ""} for c in result_df.columns],
+                "is_ephemeral": True, "success": True,
+            }
+            dims_col    = [result_df.columns[0]] if len(result_df.columns) > 0 else []
+            meas_col    = [result_df.columns[1]] if len(result_df.columns) > 1 else []
+            # Prefer LLM-specified dimensions/measures if they exist in the result
+            lm_dims = [c for c in q.get("dimensions", []) if c in result_df.columns] or dims_col
+            lm_meas = [c for c in q.get("measures", []) if c in result_df.columns] or meas_col
+            dashboard_elements.append({
+                "type": "chart", "datasetId": ds_id,
+                "dimensions": lm_dims, "measures": lm_meas,
+                "chartType": chart_t, "agg": "sum", "reasoning": q_label,
+            })
+
+        if grounded_insight:
+            dashboard_elements.append({
+                "type": "insight", "text": f"**{q_label}**\n{grounded_insight}",
+                "reasoning": grounded_insight,
+            })
+
+        analyses_detail.append({
+            "question": q_label, "insight": grounded_insight,
+            "python_code": duckdb_sql, "chart_type": chart_t, "success": exec_success,
+        })
+        yield f"event: token\ndata: {json.dumps({'text': f' ✓ {q_label[:50]}'})}\n\n"
+        await asyncio.sleep(0)
+
+    kpi_elements = []
+    for kpi in result.get("kpis", []):
+        kpi_elements.append({
+            "type": "kpi", "query": kpi.get("label", "Metric"),
+            "value": kpi.get("value", 0),
+            "formatted_value": kpi.get("formatted", str(kpi.get("value", 0))),
+            "reasoning": kpi.get("label", "Key metric"),
+        })
+    dashboard_elements = kpi_elements + dashboard_elements
+
+    if dashboard_elements:
+        dashboard_payload = {
+            "actions": [{
+                "type":            "create_dashboard",
+                "dashboardType":   "agentic",
+                "layoutStrategy":  result.get("layout", "kpi-dashboard"),
+                "elements":        dashboard_elements,
+                "reasoning":       primary_objective,
+                "analyses_detail": analyses_detail,
+                "includeInsights": False,
+            }],
+            "reasoning":  primary_objective,
+            "merge_info": None,
+        }
+        yield f"event: actions\ndata: {json.dumps(dashboard_payload)}\n\n"
+        await asyncio.sleep(0)
+
+    # ── Optional anomaly investigation ─────────────────────────────────────────
+    if anomaly_question:
+        yield f"event: token\ndata: {json.dumps({'text': f'✦ Investigating anomaly: {anomaly_question[:80]}'})}\n\n"
+        await asyncio.sleep(0)
+
+        path_result = formulator.generate_analysis_path_t2(
+            query=anomaly_question,
+            schema_context=schema,
+            dataset_metadata=DATASET_METADATA,
+            measure_stats=measure_stats,
+            schema_columns=meta_cols,
+            dataset_id=dataset_id,
+        )
+
+        if path_result:
+            path_token_usage = path_result.get("token_usage", {})
+            narrative_path   = path_result.get("narrative", anomaly_question)
+            steps_plan       = path_result.get("analysis_path", [])
+            rendered_steps   = []
+
+            for step in steps_plan:
+                step_type  = step.get("step_type", "insight_note")
+                step_id    = step.get("step_id", len(rendered_steps) + 1)
+                title      = step.get("title", f"Step {step_id}")
+                duckdb_sql = step.get("duckdb_sql", "")
+
+                if step_type == "metric_summary":
+                    rendered_steps.append({
+                        "step_id": step_id, "step_type": "metric_summary", "title": title,
+                        "kpi_value": step.get("kpi_value", 0),
+                        "kpi_formatted": step.get("kpi_formatted", str(step.get("kpi_value", 0))),
+                        "kpi_delta": step.get("kpi_delta", None),
+                    })
+                elif step_type in ("dimension_breakdown", "time_comparison", "driver_analysis"):
+                    if duckdb_sql:
+                        exec_r = _execute_duckdb_step(duckdb_sql, dataset_id)
+                        if exec_r.get("success") and exec_r.get("result_type") == "table":
+                            rd   = exec_r.get("result_data", [])
+                            rc   = exec_r.get("result_columns") or (list(rd[0].keys()) if rd else [])
+                            dsid = str(uuid.uuid4())
+                            rdf  = pd.DataFrame(rd, columns=rc)
+                            DATASETS[dsid] = rdf
+                            DATASET_METADATA[dsid] = {
+                                "filename": f"agentic_path_{dsid[:8]}", "dataset_name": title[:60],
+                                "dataset_summary": title,
+                                "columns": [{"name": c, "type": _infer_col_type(c, rdf, {}), "description": ""} for c in rdf.columns],
+                                "is_ephemeral": True, "success": True,
+                            }
+                            ax = step.get("x_column", "")
+                            ay = step.get("y_column", "")
+                            ax = ax if ax in rdf.columns else (rdf.columns[0] if len(rdf.columns) > 0 else ax)
+                            ay = ay if ay in rdf.columns else (rdf.columns[1] if len(rdf.columns) > 1 else ay)
+                            rendered_steps.append({
+                                "step_id": step_id, "step_type": step_type, "title": title,
+                                "chart_type": step.get("chart_type", "bar"),
+                                "datasetId": dsid, "dimensions": [ax], "measures": [ay],
+                            })
+                        else:
+                            rendered_steps.append({
+                                "step_id": step_id, "step_type": "insight_note",
+                                "title": title, "content": f"Could not compute: {title}.",
+                            })
+                elif step_type == "insight_note":
+                    rendered_steps.append({
+                        "step_id": step_id, "step_type": "insight_note",
+                        "title": title, "content": step.get("content", ""),
+                    })
+
+                yield f"event: token\ndata: {json.dumps({'text': f' ✓ {title}'})}\n\n"
+                await asyncio.sleep(0)
+
+            if rendered_steps:
+                path_payload = {
+                    "actions": [{
+                        "type":      "create_analysis_path",
+                        "narrative": narrative_path,
+                        "steps":     rendered_steps,
+                        "reasoning": path_result.get("reasoning", ""),
+                    }],
+                    "reasoning": narrative_path,
+                }
+                yield f"event: actions\ndata: {json.dumps(path_payload)}\n\n"
+                token_usage = {
+                    k: token_usage.get(k, 0) + path_token_usage.get(k, 0)
+                    for k in set(token_usage) | set(path_token_usage)
+                }
+
+    yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
+
+
 @app.post("/agentic-analyze")
 async def agentic_analyze(request: AgentQueryRequest):
     """
@@ -7083,6 +9162,17 @@ async def agentic_analyze(request: AgentQueryRequest):
     import uuid as _uuid
 
     async def event_stream() -> AsyncGenerator[str, None]:
+        # ── Tier 2 early branch ───────────────────────────────────────────────
+        _aa_hinted = request.dataset_id
+        if (
+            _aa_hinted
+            and _aa_hinted in DUCKDB_STORES
+            and not DATASET_METADATA.get(_aa_hinted, {}).get("is_ephemeral", False)
+        ):
+            async for chunk in _agentic_analyze_t2(request, _aa_hinted):
+                yield chunk
+            return
+
         try:
             session_id = request.session_id or str(_uuid.uuid4())
 
@@ -7090,11 +9180,19 @@ async def agentic_analyze(request: AgentQueryRequest):
                 yield f"event: error\ndata: {json.dumps({'error': 'API key required'})}\n\n"
                 return
 
-            scope_ids = [
-                did for did in DATASETS
-                if did not in MERGED_DATASETS
-                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
-            ]
+            # Pin to the active dataset when the frontend sends a valid dataset_id.
+            _aa_hinted_id = request.dataset_id
+            if _aa_hinted_id and (
+                _aa_hinted_id in DATASETS
+            ) and not DATASET_METADATA.get(_aa_hinted_id, {}).get("is_ephemeral", False):
+                scope_ids = [_aa_hinted_id]
+                print(f"✦ agentic-analyze: pinned scope to dataset_id={_aa_hinted_id[:8]}")
+            else:
+                scope_ids = [
+                    did for did in DATASETS
+                    if did not in MERGED_DATASETS
+                    and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+                ]
             if not scope_ids:
                 yield f"event: error\ndata: {json.dumps({'error': 'No datasets loaded. Upload CSV files first.'})}\n\n"
                 return
@@ -7117,7 +9215,7 @@ async def agentic_analyze(request: AgentQueryRequest):
             else:
                 primary_id = find_primary_dataset(all_rels, DATASETS) or scope_ids[0]
                 merged_df, join_desc = build_merged_dataset(primary_id, all_rels, DATASETS)
-                working_df = merged_df if merged_df is not None else DATASETS[primary_id]
+                working_df = merged_df if merged_df is not None else DATASETS.get(primary_id, pd.DataFrame())
 
             merged_columns = list(working_df.columns)
 
@@ -7179,7 +9277,7 @@ async def agentic_analyze(request: AgentQueryRequest):
                 q_label    = q.get("question", "Analysis")
                 q_code     = q.get("pandas_code", "")
                 chart_t    = q.get("chart_type", "bar")
-                exec_result = formulator._execute_pandas_code(q_code, working_df, q_label) if q_code else {}
+                exec_result  = formulator._execute_pandas_code(q_code, working_df, q_label) if q_code else {}
                 exec_success = exec_result.get("success") and exec_result.get("result_type") == "table"
                 grounded_insight = q.get("insight", "")
 
@@ -7329,7 +9427,7 @@ async def agentic_analyze(request: AgentQueryRequest):
                         yield f"event: actions\ndata: {json.dumps(path_payload)}\n\n"
                         token_usage = {k: token_usage.get(k, 0) + path_token_usage.get(k, 0) for k in set(token_usage) | set(path_token_usage)}
 
-            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': token_usage})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'token_usage': formulator.get_accumulated_usage()})}\n\n"
 
         except Exception as e:
             import traceback
@@ -7369,16 +9467,39 @@ async def smart_chart(request: SmartChartRequest):
     if not request.api_key:
         raise HTTPException(status_code=400, detail="API key required")
 
-    # ── 1. Resolve scope datasets ─────────────────────────────────────────
-    scope_ids = [
-                did for did in DATASETS
-                if did not in MERGED_DATASETS
-                and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
-            ]
+    # ── 1. Resolve scope datasets (Tier 1 + Tier 2) ──────────────────────
+    # When the caller supplies a dataset_id (forwarded from the frontend's active
+    # dataset), pin the scope to that single dataset so the LLM always writes code
+    # for the correct table instead of defaulting to the first-inserted dataset.
+    _hinted_id = request.dataset_id
+    if _hinted_id and (_hinted_id in DATASETS or _hinted_id in DUCKDB_STORES):
+        scope_ids = [_hinted_id]
+        print(f"✦ /smart-chart: pinned to dataset_id={_hinted_id[:8]}")
+    else:
+        if _hinted_id:
+            print(f"⚠️ /smart-chart: dataset_id={_hinted_id[:8]} not found — falling back to all datasets")
+        scope_ids = [
+            did for did in DATASETS
+            if did not in MERGED_DATASETS
+            and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+        ] + [
+            did for did in DUCKDB_STORES
+            if did not in MERGED_DATASETS
+            and not DATASET_METADATA.get(did, {}).get("is_ephemeral", False)
+        ]
     if not scope_ids:
         raise HTTPException(status_code=400, detail="No datasets loaded. Upload CSV files first.")
 
-    # ── 2. Pre-join datasets (same logic as /unified-agent) ───────────────
+    # ── 2. Pre-join datasets ──────────────────────────────────────────────
+    _sc_t2_stubs = {
+        did: pd.DataFrame(columns=[
+            c["name"] for c in
+            (DATASET_METADATA.get(did, {}).get("columns") or tier2_engine.get_parquet_schema(did) or [])
+        ])
+        for did in DUCKDB_STORES if did in scope_ids
+    }
+    _sc_datasets_merged = {**DATASETS, **_sc_t2_stubs}
+
     all_rels = [
         r for r in DATASET_RELATIONSHIPS
         if r.get("dataset_a_id") in scope_ids
@@ -7386,65 +9507,118 @@ async def smart_chart(request: SmartChartRequest):
         and r.get("status") == "accepted"
     ]
 
-    if len(scope_ids) == 1 or not all_rels:
+    # ── 2b. Tier 2 early path: DuckDB SQL on full Parquet — no sampling ─────
+    # For Tier 2 single-dataset requests we generate DuckDB SQL directly so every
+    # SUM/COUNT/AVG reflects the full dataset, not a 1.87% sample.
+    _sc_t2_precomputed = None
+    if len(scope_ids) == 1 and scope_ids[0] in DUCKDB_STORES:
         source_dataset_id = scope_ids[0]
-        working_df = DATASETS[source_dataset_id]
-    else:
-        primary_id = find_primary_dataset(all_rels, DATASETS) or scope_ids[0]
-        source_dataset_id = primary_id
-        merged_df, _ = build_merged_dataset(primary_id, all_rels, DATASETS)
-        working_df = merged_df if merged_df is not None else DATASETS[primary_id]
-
-    merged_columns = list(working_df.columns)
-
-    # ── 3. Build schema context ───────────────────────────────────────────
-    schema = build_schema_context(scope_ids, DATASETS, DATASET_METADATA, DATASET_RELATIONSHIPS)
-
-    # ── 4. Single LLM call ────────────────────────────────────────────────
-    formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
-    result = formulator.generate_single_chart_code(
-        user_request=request.user_request,
-        schema_context=schema,
-        all_datasets=DATASETS,
-        dataset_metadata=DATASET_METADATA,
-        merged_columns=merged_columns,
-    )
-
-    if not result:
-        raise HTTPException(status_code=500, detail="Chart code generation failed. Try rephrasing your request.")
-
-    pandas_code = result["pandas_code"]
-    dims        = result["dimensions"]
-    measures    = result["measures"]
-    chart_type  = result["chart_type"]
-    title       = result["title"]
-
-    # ── 5. Execute pandas code natively (with one self-healing retry) ─────
-    exec_result = formulator._execute_pandas_code(pandas_code, working_df, request.user_request)
-
-    if not exec_result.get("success") or exec_result.get("result_type") != "table":
-        exec_error = exec_result.get("answer", "Code execution returned no tabular result.")
-        print(f"⚠️ First execution failed, attempting self-heal: {exec_error}")
-        fixed_code = formulator.fix_pandas_code(
-            pandas_code, exec_error, request.user_request,
-            working_df.columns.tolist()
+        _sc_t2_schema = DATASET_METADATA.get(source_dataset_id, {}).get("columns", [])
+        _sc_formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
+        _sc_sql_spec = _sc_formulator.generate_transform_duckdb_sql(
+            transform_request=request.user_request,
+            parent_chart_context={"title": "", "dimensions": [], "measures": [], "chart_type": "bar"},
+            schema_columns=_sc_t2_schema,
+            view_name="df",
         )
-        if fixed_code:
-            exec_result = formulator._execute_pandas_code(fixed_code, working_df, request.user_request)
-            if exec_result.get("success") and exec_result.get("result_type") == "table":
-                pandas_code = fixed_code
-                print("✅ Self-heal succeeded on retry")
-            else:
-                error_hint = exec_result.get("answer", exec_error)
-                raise HTTPException(status_code=422, detail=f"Pandas execution failed: {error_hint}")
+        if not _sc_sql_spec or not _sc_sql_spec.get("sql"):
+            raise HTTPException(status_code=500, detail="Chart SQL generation failed for large dataset. Try rephrasing.")
+        from tier2_engine import execute_duckdb_query as _sc_exec_query
+        _sc_result_df = _sc_exec_query(source_dataset_id, _sc_sql_spec["sql"])
+        if _sc_result_df is None or _sc_result_df.empty:
+            raise HTTPException(status_code=422, detail="Chart query produced an empty result on large dataset.")
+        print(f"🦆 smart-chart Tier 2 DuckDB: {len(_sc_result_df)} rows returned from full Parquet")
+        _sc_t2_precomputed = {
+            "result_data": _sc_result_df.to_dict(orient="records"),
+            "result_cols": list(_sc_result_df.columns),
+            "dims":        _sc_sql_spec.get("dimensions", []),
+            "measures":    _sc_sql_spec.get("measures", []),
+            "chart_type":  _sc_sql_spec.get("chart_type", "bar"),
+            "title":       _sc_sql_spec.get("title", request.user_request),
+            "pandas_code": _sc_sql_spec["sql"],
+        }
+
+    if _sc_t2_precomputed is None:
+        # ── Tier 1 / multi-dataset path: existing working_df + pandas execution ──
+        if len(scope_ids) == 1 or not all_rels:
+            source_dataset_id = scope_ids[0]
+            working_df = DATASETS[source_dataset_id]
         else:
-            raise HTTPException(status_code=422, detail=f"Pandas execution failed: {exec_error}")
+            primary_id = find_primary_dataset(all_rels, _sc_datasets_merged) or scope_ids[0]
+            source_dataset_id = primary_id
+            merged_df, _ = build_merged_dataset(primary_id, all_rels, _sc_datasets_merged)
+            working_df = merged_df if merged_df is not None else _sc_datasets_merged.get(primary_id, pd.DataFrame())
 
-    result_data = exec_result.get("result_data", [])
-    if not result_data:
-        raise HTTPException(status_code=422, detail="Query produced an empty result set.")
+        merged_columns = list(working_df.columns)
 
-    result_cols = exec_result.get("result_columns") or list(result_data[0].keys())
+        # ── 3. Build schema context ───────────────────────────────────────────
+        schema = build_schema_context(scope_ids, _sc_datasets_merged, DATASET_METADATA, DATASET_RELATIONSHIPS)
+
+        # ── 4. Single LLM call ────────────────────────────────────────────────
+        formulator = GeminiDataFormulator(api_key=request.api_key, model=request.model, gemma_model=request.gemma_model)
+        result = formulator.generate_single_chart_code(
+            user_request=request.user_request,
+            schema_context=schema,
+            all_datasets=DATASETS,
+            dataset_metadata=DATASET_METADATA,
+            merged_columns=merged_columns,
+        )
+
+        if not result:
+            raise HTTPException(status_code=500, detail="Chart code generation failed. Try rephrasing your request.")
+
+        pandas_code = result["pandas_code"]
+        dims        = result["dimensions"]
+        measures    = result["measures"]
+        chart_type  = result["chart_type"]
+        title       = result["title"]
+
+        # ── 5. Execute pandas code natively (with one self-healing retry) ─────
+        exec_result = formulator._execute_pandas_code(pandas_code, working_df, request.user_request)
+
+        if not exec_result.get("success") or exec_result.get("result_type") != "table":
+            exec_error = exec_result.get("answer", "Code execution returned no tabular result.")
+            print(f"⚠️ First execution failed, attempting self-heal: {exec_error}")
+            fixed_code = formulator.fix_pandas_code(
+                pandas_code, exec_error, request.user_request,
+                working_df.columns.tolist()
+            )
+            if fixed_code:
+                exec_result = formulator._execute_pandas_code(fixed_code, working_df, request.user_request)
+                if exec_result.get("success") and exec_result.get("result_type") == "table":
+                    pandas_code = fixed_code
+                    print("✅ Self-heal succeeded on retry")
+                else:
+                    error_hint = exec_result.get("answer", exec_error)
+                    raise HTTPException(status_code=422, detail=f"Pandas execution failed: {error_hint}")
+            else:
+                raise HTTPException(status_code=422, detail=f"Pandas execution failed: {exec_error}")
+
+        result_data = exec_result.get("result_data", [])
+        if not result_data:
+            raise HTTPException(status_code=422, detail="Query produced an empty result set.")
+
+        raw_result_cols = exec_result.get("result_columns")
+        if raw_result_cols:
+            result_cols = raw_result_cols
+        elif result_data and isinstance(result_data[0], dict):
+            result_cols = list(result_data[0].keys())
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail="Pandas code produced a non-tabular result. Rephrase the request to return a DataFrame."
+            )
+    else:
+        # Unpack Tier 2 precomputed results into the variables expected by step 6
+        result_data  = _sc_t2_precomputed["result_data"]
+        result_cols  = _sc_t2_precomputed["result_cols"]
+        dims         = _sc_t2_precomputed["dims"]
+        measures     = _sc_t2_precomputed["measures"]
+        chart_type   = _sc_t2_precomputed["chart_type"]
+        title        = _sc_t2_precomputed["title"]
+        pandas_code  = _sc_t2_precomputed["pandas_code"]
+        if not result_data:
+            raise HTTPException(status_code=422, detail="Query produced an empty result set.")
 
     # ── 6. Register as ephemeral dataset ──────────────────────────────────
     ds_id = str(uuid.uuid4())
@@ -7464,13 +9638,31 @@ async def smart_chart(request: SmartChartRequest):
         "success": True,
     }
 
-    # Resolve actual dim/measure names against result_df columns
-    actual_dims = [c for c in dims if c in result_df.columns] or (
-        [result_df.columns[0]] if len(result_df.columns) > 0 else dims
-    )
-    actual_meas = [c for c in measures if c in result_df.columns] or (
-        [result_df.columns[1]] if len(result_df.columns) > 1 else measures
-    )
+    # Resolve actual dim/measure names against result_df columns.
+    # When LLM-returned names don't match (e.g. the pandas code renamed a column),
+    # use a dtype-aware fallback instead of blind positional assignment so we don't
+    # silently swap a numeric column onto the categorical axis.
+    def _resolve_roles(result_df: pd.DataFrame, llm_dims: list, llm_meas: list):
+        matched_dims = [c for c in llm_dims if c in result_df.columns]
+        matched_meas = [c for c in llm_meas if c in result_df.columns]
+        if matched_dims and matched_meas:
+            return matched_dims, matched_meas
+
+        non_numeric_cols = [c for c in result_df.columns if not pd.api.types.is_numeric_dtype(result_df[c])]
+        numeric_cols     = [c for c in result_df.columns if  pd.api.types.is_numeric_dtype(result_df[c])]
+
+        resolved_dims = matched_dims or non_numeric_cols or ([result_df.columns[0]] if len(result_df.columns) > 0 else llm_dims)
+        resolved_meas = matched_meas or numeric_cols     or ([result_df.columns[1]] if len(result_df.columns) > 1 else llm_meas)
+
+        if not matched_dims or not matched_meas:
+            print(
+                f"⚠️ /smart-chart dim/measure mismatch — LLM returned "
+                f"dims={llm_dims}, meas={llm_meas} but result has cols={list(result_df.columns)}. "
+                f"Resolved via dtype inference: dims={resolved_dims}, meas={resolved_meas}"
+            )
+        return resolved_dims, resolved_meas
+
+    actual_dims, actual_meas = _resolve_roles(result_df, dims, measures)
 
     # ── 7. Run /charts aggregation on the already-shaped data ─────────────
     # Pass the pre-computed table so _agg() is skipped (data is already shaped)
@@ -7934,4 +10126,397 @@ async def query_engine_endpoint(request: QueryEngineRequest):
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# IDP (India Data Portal) connector endpoints
+# ---------------------------------------------------------------------------
+
+class IDPResolveRequest(BaseModel):
+    url: str
+
+class IDPImportRequest(BaseModel):
+    url: str
+
+class DBConnectRequest(BaseModel):
+    db_type: str                       # "postgresql" or "mysql"
+    host: str
+    port: int
+    database: str
+    user: str
+    password: str
+
+class DBImportRequest(BaseModel):
+    session_token: str
+    table_name: str
+    query_filter: Optional[str] = None  # Optional WHERE clause
+
+
+@app.post("/idp/resolve")
+async def idp_resolve(request: IDPResolveRequest):
+    """
+    Resolve an IDP dataset URL to CKAN metadata without downloading any data.
+
+    Returns a preview payload — dataset name, columns, row count estimate,
+    file size, and tier classification — so the frontend can show the user
+    what they are about to import before committing.
+    """
+    try:
+        parsed = idp_connector.parse_idp_url(request.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        resource = idp_connector.resolve_resource(
+            parsed["package_slug"], parsed["sku"]
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    tier = idp_connector.determine_tier(resource.get("size"))
+
+    # Lightweight row count (optional — may be None for very large datasets
+    # or when DataStore is inactive).
+    row_count = None
+    if resource.get("datastore_active") and resource.get("id"):
+        row_count = idp_connector.fetch_row_count(resource["id"])
+
+    # Build column preview from additional_info if available.
+    additional_info = resource.get("additional_info") or []
+    columns_preview = [
+        {"name": item.get("name") or item.get("field", ""), "description": item.get("description", "")}
+        for item in additional_info
+        if item.get("name") or item.get("field")
+    ]
+
+    size_bytes = resource.get("size")
+    size_mb = round(size_bytes / (1024 * 1024), 1) if size_bytes else None
+
+    print(f"🔍 IDP resolve: {parsed['package_slug']} / {parsed['sku']} "
+          f"→ tier={tier}, size={size_mb} MB, rows={row_count}")
+
+    return {
+        "package_slug":     parsed["package_slug"],
+        "sku":              parsed["sku"],
+        "resource_id":      resource["id"],
+        "name":             resource["name"],
+        "description":      resource.get("description", ""),
+        "sector":           resource.get("sector", ""),
+        "granularity":      resource.get("granularity", ""),
+        "years_covered":    resource.get("years_covered", ""),
+        "size_bytes":       size_bytes,
+        "size_mb":          size_mb,
+        "row_count":        row_count,
+        "columns_preview":  columns_preview,
+        "tier":             tier,
+        "datastore_active": resource.get("datastore_active", False),
+        "download_url":     resource.get("url", ""),
+        "geo_columns":      resource.get("geo_columns", []),
+        "data_insights":    resource.get("data_insights", []),
+    }
+
+
+@app.post("/idp/import")
+async def idp_import(request: IDPImportRequest):
+    """
+    Import an IDP dataset into Dfuse.
+
+    Tier routing:
+      • Tier 1 (< 50 MB): downloads CSV → pandas DataFrame → DATASETS (unchanged).
+      • Tier 2 (50–300 MB): downloads CSV or paginates DataStore → Parquet → DUCKDB_STORES.
+      • Tier 3 (> 300 MB): returns a clear message (zero-copy not yet implemented).
+
+    Returns the same response shape as /upload so the frontend flow is unchanged.
+    """
+    try:
+        parsed = idp_connector.parse_idp_url(request.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        resource = idp_connector.resolve_resource(
+            parsed["package_slug"], parsed["sku"]
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    tier = idp_connector.determine_tier(resource.get("size"))
+
+    # -----------------------------------------------------------------------
+    # Tier 3 guard — zero-copy not yet implemented
+    # -----------------------------------------------------------------------
+    if tier == "zerocopy":
+        size_mb = round(resource["size"] / (1024 * 1024), 1) if resource.get("size") else "?"
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This dataset is ~{size_mb} MB, which exceeds the 300 MB DuckDB limit. "
+                "Zero-copy streaming for datasets this large is not yet implemented."
+            ),
+        )
+
+    # -----------------------------------------------------------------------
+    # Tier 2 path — large IDP dataset → DuckDB Parquet
+    # -----------------------------------------------------------------------
+    if tier == "duckdb":
+        dataset_id = str(uuid.uuid4())
+        try:
+            t2_result = idp_connector.import_idp_tier2(resource, dataset_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Tier 2 IDP import failed: {exc}")
+
+        schema_cols = get_parquet_schema(dataset_id)
+        dimensions = [c["name"] for c in schema_cols if c["col_type"] == "dimension"]
+        measures   = [c["name"] for c in schema_cols if c["col_type"] == "measure"]
+
+        meta = {
+            "filename": f"{resource['name']}.csv",
+            "source": "idp-ckan",
+            "idp_url": request.url,
+            "idp_resource_id": resource["id"],
+            "idp_name": resource["name"],
+            "storage_tier": "duckdb",
+            "parquet_path": t2_result["path"],
+            "parquet_size_mb": t2_result["parquet_size_mb"],
+            "columns": schema_cols,
+            "row_count": t2_result["row_count"],
+        }
+        DATASET_METADATA[dataset_id] = meta
+
+        print(f"📦 IDP Tier 2 import: {resource['name']} → {t2_result['row_count']:,} rows "
+              f"({t2_result['parquet_size_mb']} MB Parquet)")
+
+        return {
+            "dataset_id":               dataset_id,
+            "filename":                 f"{resource['name']}.csv",
+            "storage_tier":             "duckdb",
+            "columns":                  t2_result["columns"],
+            "dimensions":               dimensions,
+            "measures":                 measures,
+            "rows":                     t2_result["row_count"],
+            "parquet_size_mb":          t2_result["parquet_size_mb"],
+            "source":                   "idp-ckan",
+            "idp_resource_id":          resource["id"],
+            "idp_name":                 resource["name"],
+            "relationships_detected":   False,
+            "pending_relationship_count": 0,
+        }
+
+    # -----------------------------------------------------------------------
+    # Tier 1 path — small IDP dataset → pandas (unchanged)
+    # -----------------------------------------------------------------------
+    download_url = resource.get("url")
+    if not download_url:
+        raise HTTPException(
+            status_code=502,
+            detail="No download URL found for this resource in the CKAN metadata.",
+        )
+
+    try:
+        df = idp_connector.download_csv_as_dataframe(download_url)
+    except RuntimeError as csv_exc:
+        # CSV download failed (e.g., server-side 500 on ckandev file storage).
+        # Fall back to DataStore pagination if the resource has an active DataStore.
+        if resource.get("datastore_active") and resource.get("id"):
+            print(f"⚠️  CSV download failed ({csv_exc}); falling back to DataStore pagination")
+            try:
+                df = idp_connector.fetch_via_datastore(resource["id"])
+                print(f"   DataStore fallback: fetched {len(df)} rows via datastore_search")
+            except RuntimeError as ds_exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"CSV download failed: {csv_exc}. "
+                        f"DataStore fallback also failed: {ds_exc}"
+                    ),
+                )
+        else:
+            raise HTTPException(status_code=502, detail=str(csv_exc))
+
+    if df.empty:
+        raise HTTPException(status_code=400, detail="The downloaded dataset is empty.")
+
+    dataset_id = str(uuid.uuid4())
+    DATASETS[dataset_id] = df
+
+    meta = idp_connector.build_idp_metadata(resource, df, request.url)
+    meta["storage_tier"] = "pandas"
+    if dataset_id not in DATASET_METADATA:
+        DATASET_METADATA[dataset_id] = {}
+    DATASET_METADATA[dataset_id].update(meta)
+
+    categorized = _categorize_columns(df)
+
+    # Auto-detect cross-dataset relationships when 2+ datasets are loaded.
+    relationships_detected = []
+    if len(DATASETS) >= 2:
+        new_links = _detect_relationships(DATASETS)
+        existing_decisions: Dict[str, str] = {
+            f"{l['dataset_a_id']}:{l['col_a']}:{l['dataset_b_id']}:{l['col_b']}": l["status"]
+            for l in DATASET_RELATIONSHIPS
+            if l["status"] in ("accepted", "rejected")
+        }
+        for lnk in new_links:
+            pair_key = f"{lnk['dataset_a_id']}:{lnk['col_a']}:{lnk['dataset_b_id']}:{lnk['col_b']}"
+            if pair_key in existing_decisions:
+                lnk["status"] = existing_decisions[pair_key]
+        DATASET_RELATIONSHIPS.clear()
+        DATASET_RELATIONSHIPS.extend(new_links)
+        relationships_detected = [l for l in new_links if l["status"] == "pending_confirmation"]
+
+    print(f"📦 IDP Tier 1 import: {resource['name']} → dataset_id={dataset_id[:8]} "
+          f"| shape={df.shape}")
+
+    return {
+        "dataset_id":               dataset_id,
+        "filename":                 f"{resource['name']}.csv",
+        "storage_tier":             "pandas",
+        "columns":                  list(df.columns),
+        "dimensions":               categorized["dimensions"],
+        "measures":                 categorized["measures"],
+        "rows":                     len(df),
+        "source":                   "idp-ckan",
+        "idp_resource_id":          resource["id"],
+        "idp_name":                 resource["name"],
+        "relationships_detected":   len(relationships_detected) > 0,
+        "pending_relationship_count": len(relationships_detected),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Database connector endpoints (Tier 2: PostgreSQL + MySQL)
+# ---------------------------------------------------------------------------
+
+@app.post("/db/connect")
+async def db_connect(request: DBConnectRequest):
+    """
+    Test a database connection and return the table list.
+
+    Credentials are stored server-side in a short-lived session (30 min TTL).
+    The response returns a session_token — never the raw credentials.
+
+    Supports:
+        db_type = "postgresql" (via psycopg2-binary)
+        db_type = "mysql"      (via pymysql)
+    """
+    if request.db_type not in ("postgresql", "mysql"):
+        raise HTTPException(status_code=400, detail="db_type must be 'postgresql' or 'mysql'.")
+
+    # Build driver-specific conn_params dict
+    if request.db_type == "postgresql":
+        conn_params = {
+            "host": request.host,
+            "port": request.port,
+            "dbname": request.database,
+            "user": request.user,
+            "password": request.password,
+            "connect_timeout": 15,
+        }
+    else:  # mysql
+        conn_params = {
+            "host": request.host,
+            "port": request.port,
+            "database": request.database,
+            "user": request.user,
+            "password": request.password,
+            "connect_timeout": 15,
+            "cursorclass": None,
+        }
+        # Remove None values (pymysql doesn't accept cursorclass=None)
+        conn_params = {k: v for k, v in conn_params.items() if v is not None}
+
+    try:
+        tables = discover_db_tables(request.db_type, conn_params)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Database connection failed: {exc}",
+        )
+
+    session_token = create_db_session(request.db_type, conn_params)
+
+    print(f"🔌 DB connect: {request.db_type} @ {request.host}:{request.port}/{request.database} "
+          f"→ {len(tables)} tables")
+
+    return {
+        "session_token": session_token,
+        "db_type": request.db_type,
+        "host": request.host,
+        "database": request.database,
+        "table_count": len(tables),
+        "tables": tables,
+    }
+
+
+@app.post("/db/import")
+async def db_import_table(request: DBImportRequest):
+    """
+    Import a database table into a Tier 2 Parquet dataset.
+
+    Uses the session_token returned by POST /db/connect to retrieve connection
+    params (credentials never travel over the wire again).
+
+    Returns the same response shape as POST /upload with storage_tier = "duckdb".
+    """
+    try:
+        session = get_db_session(request.session_token)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    db_type = session["db_type"]
+    conn_params = session["conn_params"]
+    dataset_id = str(uuid.uuid4())
+
+    print(f"📥 DB import: {db_type} table='{request.table_name}' "
+          f"filter='{request.query_filter or 'none'}' → dataset {dataset_id[:8]}")
+
+    try:
+        t2_result = import_from_db(
+            dataset_id=dataset_id,
+            db_type=db_type,
+            conn_params=conn_params,
+            table_name=request.table_name,
+            query_filter=request.query_filter,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Database import failed: {exc}")
+
+    schema_cols = get_parquet_schema(dataset_id)
+    dimensions = [c["name"] for c in schema_cols if c["col_type"] == "dimension"]
+    measures   = [c["name"] for c in schema_cols if c["col_type"] == "measure"]
+
+    DATASET_METADATA[dataset_id] = {
+        "filename": f"{request.table_name} ({db_type})",
+        "source": f"db-{db_type}",
+        "db_type": db_type,
+        "table_name": request.table_name,
+        "query_filter": request.query_filter,
+        "storage_tier": "duckdb",
+        "parquet_path": t2_result["path"],
+        "parquet_size_mb": t2_result["parquet_size_mb"],
+        "columns": schema_cols,
+        "row_count": t2_result["row_count"],
+        "upload_timestamp": pd.Timestamp.now().isoformat(),
+    }
+
+    print(f"✅ DB import complete: {t2_result['row_count']:,} rows "
+          f"→ {t2_result['parquet_size_mb']} MB Parquet ({dataset_id[:8]})")
+
+    return {
+        "dataset_id":               dataset_id,
+        "filename":                 f"{request.table_name} ({db_type})",
+        "storage_tier":             "duckdb",
+        "columns":                  t2_result["columns"],
+        "dimensions":               dimensions,
+        "measures":                 measures,
+        "rows":                     t2_result["row_count"],
+        "parquet_size_mb":          t2_result["parquet_size_mb"],
+        "source":                   f"db-{db_type}",
+        "db_type":                  db_type,
+        "table_name":               request.table_name,
+        "relationships_detected":   False,
+        "pending_relationship_count": 0,
+    }
 

@@ -264,22 +264,30 @@ export default function DataLibraryPage() {
                 </p>
               </div>
               <button
-                onClick={() => alert('Database connections coming soon!')}
+                onClick={() => navigate('/library/datasets/new', { state: { source: 'db' } })}
                 className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors"
-                style={{ backgroundColor: '#F3F4F6', color: '#374151', border: '1px solid #E5E7EB' }}
+                style={{ backgroundColor: '#EEF2FF', color: '#4F46E5', border: '1px solid #C7D2FE' }}
               >
                 <Plug size={14} />
                 Connect Database
               </button>
             </div>
             <div className="rounded-xl border-2 border-dashed flex flex-col items-center justify-center py-14 bg-white" style={{ borderColor: '#E5E7EB' }}>
-              <div className="w-12 h-12 rounded-full flex items-center justify-center mb-3" style={{ backgroundColor: '#F3F4F6' }}>
-                <Database size={22} style={{ color: '#9CA3AF' }} />
+              <div className="w-12 h-12 rounded-full flex items-center justify-center mb-3" style={{ backgroundColor: '#EEF2FF' }}>
+                <Database size={22} style={{ color: '#4F46E5' }} />
               </div>
-              <h3 style={{ fontSize: '14px', fontWeight: 600, color: '#374151' }}>Database connections coming soon</h3>
-              <p style={{ fontSize: '12px', color: '#9CA3AF', marginTop: '6px' }}>
-                Connect PostgreSQL, MySQL, and more to query data directly.
+              <h3 style={{ fontSize: '14px', fontWeight: 600, color: '#374151' }}>Connect PostgreSQL or MySQL</h3>
+              <p style={{ fontSize: '12px', color: '#9CA3AF', marginTop: '6px', textAlign: 'center', maxWidth: 280 }}>
+                Import tables directly — up to 300 MB via DuckDB Parquet.
+                Credentials are held in memory for 30 minutes only.
               </p>
+              <button
+                onClick={() => navigate('/library/datasets/new', { state: { source: 'db' } })}
+                className="mt-4 px-4 py-2 rounded-lg text-sm font-semibold text-white"
+                style={{ backgroundColor: '#4F46E5' }}
+              >
+                Connect a Database
+              </button>
             </div>
           </section>
         </div>

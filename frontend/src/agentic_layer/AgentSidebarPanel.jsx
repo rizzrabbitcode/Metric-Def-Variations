@@ -857,7 +857,12 @@ export function AgentSidebarPanel({
       if (!parsedActions) throw new Error('No actions received from stream');
 
       // ── Ask mode result ──
-      if (mode === 'ask' && parsedActions.ask_mode_result) {
+      // Also render in canvas mode when there are no chart/canvas actions
+      // (e.g. Tier 2 DuckDB text answers) so results are not silently lost.
+      const hasChartActions = parsedActions.actions?.some(
+        a => a.type === 'create_chart' || a.type === 'create_insight' || a.type === 'ai_explore'
+      );
+      if (parsedActions.ask_mode_result && (mode === 'ask' || !hasChartActions)) {
         const aiResult = parsedActions.ask_mode_result;
         setCurrentMessages(prev => [...prev, {
           type: 'ai_answer',

@@ -279,7 +279,44 @@ class GeminiDataFormulator:
         
         self.pandas_agent = None
         self.llm = None
+
+        # Per-request usage accumulator — populated automatically by run_gemini_with_usage().
+        # Endpoints call self.get_accumulated_usage() for the done event instead of
+        # manually merging token_usage from each individual LLM call.
+        self._usage_log: list = []
+        self._total_usage: dict = {
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0,
+            "cachedTokens": 0,
+            "thoughtsTokens": 0,
+            "apiCalls": 0,
+        }
     
+    def get_accumulated_usage(self) -> dict:
+        """
+        Return the total token usage and per-call log for all LLM calls made on
+        this formulator instance (i.e. this request).
+
+        Shape returned — compatible with the existing frontend updateTokenUsage():
+        {
+          "inputTokens": int,
+          "outputTokens": int,
+          "totalTokens": int,
+          "cachedTokens": int,
+          "thoughtsTokens": int,
+          "apiCalls": int,
+          "call_log": [
+            {"operation": str, "model_used": str, "inputTokens": int,
+             "outputTokens": int, "totalTokens": int, "cachedTokens": int,
+             "thoughtsTokens": int, "timestamp": float},
+            ...
+          ]
+        }
+        Safe to call even if no LLM calls were made (returns zeros + empty log).
+        """
+        return {**self._total_usage, "call_log": list(self._usage_log)}
+
     def _get_langchain_model_name(self, model: str) -> str:
         """
         Model Name Mapper
@@ -381,12 +418,23 @@ class GeminiDataFormulator:
         _RETRYABLE = ('500', '503', '429')
         MAX_RETRIES = 3
 
+        # thinking_budget=0 disables extended reasoning on Gemini 2.5+ models for
+        # schema extraction tasks. Gemma models don't support thinking_config, so
+        # we only apply it when the active model is NOT a Gemma model.
+        _NO_THINK_OPS = {"Dataset Analysis", "Batch Analysis"}
+        def _make_gen_cfg(model_name: str):
+            if operation in _NO_THINK_OPS and model_name and 'gemma' not in model_name.lower():
+                return {"thinking_config": {"thinking_budget": 0}}
+            return None
+
         last_exc: Exception | None = None
         response = None
 
         for attempt in range(MAX_RETRIES):
             try:
-                response = active_model.generate_content(prompt)
+                response = active_model.generate_content(
+                    prompt, generation_config=_make_gen_cfg(active_model_name)
+                )
                 last_exc = None
                 break  # success
             except Exception as e:
@@ -404,7 +452,9 @@ class GeminiDataFormulator:
         if last_exc is not None and use_gemma and self.model is not None:
             print(f"⚠️  Gemma model failed after {MAX_RETRIES} attempt(s) ({last_exc}), falling back to primary: {self.model_name}")
             try:
-                response = self.model.generate_content(prompt)
+                response = self.model.generate_content(
+                    prompt, generation_config=_make_gen_cfg(self.model_name)
+                )
                 active_model_name = self.model_name
                 last_exc = None
             except Exception as fallback_exc:
@@ -448,6 +498,32 @@ class GeminiDataFormulator:
             token_usage["apiCalls"] = 1
             token_usage["operation"] = operation
             token_usage["model_used"] = active_model_name
+
+            # ── Automatic per-request accumulation ──────────────────────────────
+            # All LLM calls go through here, so this captures every sub-call
+            # including ones whose return value is discarded with `_` in callers.
+            import time as _time
+            log_entry = {
+                "operation":     operation,
+                "model_used":    active_model_name,
+                "inputTokens":   token_usage.get("inputTokens", 0),
+                "outputTokens":  token_usage.get("outputTokens", 0),
+                "totalTokens":   token_usage.get("totalTokens", 0),
+                "cachedTokens":  token_usage.get("cachedTokens", 0),
+                "thoughtsTokens": token_usage.get("thoughtsTokens", 0),
+                "timestamp":     _time.time(),
+            }
+            self._usage_log.append(log_entry)
+            for key in ("inputTokens", "outputTokens", "totalTokens", "cachedTokens", "thoughtsTokens"):
+                self._total_usage[key] = self._total_usage.get(key, 0) + token_usage.get(key, 0)
+            self._total_usage["apiCalls"] = self._total_usage.get("apiCalls", 0) + 1
+            print(
+                f"📊 Gemini | op={operation} | model={active_model_name} | "
+                f"in={token_usage.get('inputTokens',0)} out={token_usage.get('outputTokens',0)} "
+                f"total={token_usage.get('totalTokens',0)} "
+                f"[session cumulative: {self._total_usage['totalTokens']} over {self._total_usage['apiCalls']} call(s)]"
+            )
+            # ────────────────────────────────────────────────────────────────────
 
             response_text = response.text
             # Strip Gemma chain-of-thought preamble whenever a Gemma model is active —
@@ -1274,6 +1350,183 @@ Return ONLY valid JSON with no markdown fences, no extra text:
             print(f"⚠️ unify_and_analyse failed: {e}")
             return {}
 
+    def unify_and_analyse_t2(
+        self,
+        objective: str,
+        schema_context: dict,
+        dataset_metadata: dict,
+        measure_stats: dict,
+        schema_columns: list,
+        dataset_id: str,
+    ) -> dict:
+        """
+        SQL-native counterpart to unify_and_analyse() for Tier 2 (DuckDB/Parquet) datasets.
+
+        Key differences from unify_and_analyse():
+          - No in-memory DataFrame / no 3-row sample blocks (schema-only context).
+          - Asks the LLM for `duckdb_sql` per analysis instead of `pandas_code`.
+          - Injects explicit SQL guard rules (no source LIMIT, correct GROUP BY) to
+            ensure the generated SQL aggregates the full dataset.
+          - Returns the same outer shape as unify_and_analyse() — downstream SSE
+            streaming, ephemeral registration, and frontend code is unchanged.
+
+        Returns {} on failure.
+        """
+        datasets = schema_context.get("datasets", {})
+        rels     = schema_context.get("relationships", [])
+
+        # Schema block — column names with descriptions, no sample rows
+        table_blocks = []
+        for did, info in datasets.items():
+            descs    = info.get("column_descriptions", {})
+            meta     = dataset_metadata.get(did, {})
+            col_parts = [
+                f"{c}: {descs[c]}" if c in descs else c
+                for c in info.get("columns", [])
+            ]
+            block  = f"TABLE: {info['name']}  [id: {did}]\n"
+            block += f"Columns: {', '.join(col_parts)}\n"
+            summary = meta.get("dataset_summary", "")
+            if summary:
+                block += f"Purpose: {summary}\n"
+            row_count = meta.get("row_count", 0)
+            if row_count:
+                block += f"Rows: {row_count:,}\n"
+            table_blocks.append(block)
+
+        tables_block = ("\n" + "=" * 60 + "\n").join(table_blocks)
+
+        # Measure stats block
+        stats_lines = []
+        for col, s in measure_stats.items():
+            stats_lines.append(
+                f"- {col}: sum={s['sum']:,.2f}, avg={s['mean']:,.2f}, "
+                f"min={s['min']:,.2f}, max={s['max']:,.2f}, count={s['count']:,}"
+            )
+        stats_block = "\n".join(stats_lines) if stats_lines else "None"
+
+        # Relationship block
+        rel_lines = []
+        for r in rels:
+            an = datasets.get(r.get("dataset_a_id", ""), {}).get("name", r.get("dataset_a_id", "")[:8])
+            bn = datasets.get(r.get("dataset_b_id", ""), {}).get("name", r.get("dataset_b_id", "")[:8])
+            rel_lines.append(f"- {an}.{r.get('col_a','')} → {bn}.{r.get('col_b','')}")
+        rels_block = "\n".join(rel_lines) if rel_lines else "None"
+
+        # Exact column list for the LLM to reference (prevents column name guessing)
+        col_names = [c["name"] for c in schema_columns if isinstance(c, dict) and "name" in c]
+        cols_block = ", ".join(col_names) if col_names else "(see schema above)"
+
+        prompt = f"""You are a senior data analyst and DuckDB SQL expert.
+
+Given the schema and pre-computed statistics below, produce a comprehensive dashboard
+analysis that answers the business objective. Decompose it into 3-5 focused sub-analyses,
+each with a DuckDB SQL query that runs against a view named 'df'.
+
+AVAILABLE COLUMNS (use ONLY these exact names in your SQL):
+{cols_block}
+
+TABLES:
+{"=" * 60}
+{tables_block}
+
+RELATIONSHIPS:
+{rels_block}
+
+PRE-COMPUTED MEASURE STATISTICS (use these exact numbers for KPI values — do not recompute):
+{stats_block}
+
+BUSINESS OBJECTIVE: "{objective}"
+
+SQL RULES (must follow exactly):
+- The data is a DuckDB view named 'df' — always reference it as FROM df.
+- Use ONLY the exact column names listed in AVAILABLE COLUMNS above.
+- For aggregation queries: GROUP BY dimension → ORDER BY measure → LIMIT on result rows.
+- LIMIT applies ONLY to the final result set. NEVER write FROM (SELECT * FROM df LIMIT N) — this truncates source data and produces wrong totals.
+- Category breakdowns: SELECT dim, AGG(measure) FROM df GROUP BY dim ORDER BY 2 DESC LIMIT 50
+- Time series: SELECT DATE_TRUNC('month', date_col), AGG(measure) FROM df GROUP BY 1 ORDER BY 1 LIMIT 500
+- Default aggregation: SUM for revenue/amount/value columns, COUNT for frequency, AVG only when asked.
+- All queries must be read-only SELECT statements.
+
+CHART TYPE RULES:
+- 1 dimension + 1 measure → "bar" or "line"
+- Time/date dimension + 1 measure → "line"
+- Category breakdown ≤8 items expected → "pie"
+- 1 dimension + 2 measures → "grouped_bar"
+
+KPI RULES:
+- Select 2-4 of the most meaningful KPIs from the MEASURE STATISTICS above.
+- Use the exact pre-computed values — do not write SQL for KPIs.
+- Format large numbers with commas (e.g. 1,234,567).
+
+LAYOUT RULES:
+- "kpi-dashboard": KPI row at top, charts below (2+ KPIs and 3+ charts)
+- "hero": one large primary chart + smaller supporting charts
+- "grid": equal-sized charts in rows (4-6 charts of equal importance)
+- "flow": left-to-right narrative (time-series or story-driven)
+
+Return ONLY valid JSON with no markdown fences, no extra text:
+{{
+  "objective_summary": "<one sentence restatement of what was analysed>",
+  "tables": ["{dataset_id}"],
+  "join_path": [],
+  "analyses": [
+    {{
+      "question": "<focused sub-question>",
+      "duckdb_sql": "<complete DuckDB SELECT query — GROUP BY before LIMIT — view name is 'df'>",
+      "chart_type": "bar|line|pie|scatter|grouped_bar",
+      "dimensions": ["<col>"],
+      "measures": ["<aggregated result col alias>"],
+      "insight_text": "<one sentence insight from the data>"
+    }}
+  ],
+  "kpis": [
+    {{"label": "<metric name>", "value": 0.0, "formatted": "<formatted string>"}}
+  ],
+  "layout": "kpi-dashboard|grid|hero|flow"
+}}"""
+
+        try:
+            response_text, token_usage = self.run_gemini_with_usage(
+                prompt, operation="Unified Analysis T2"
+            )
+            print(f"✦ unify_and_analyse_t2 tokens: {token_usage.get('totalTokens', 0)}")
+
+            cleaned = response_text.strip()
+            if "```json" in cleaned:
+                cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+            elif "```" in cleaned:
+                cleaned = cleaned.split("```")[1].strip()
+            else:
+                start = cleaned.find("{")
+                end   = cleaned.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    cleaned = cleaned[start:end + 1]
+
+            parsed   = json.loads(cleaned)
+            analyses = parsed.get("analyses", [])
+            if not analyses:
+                raise ValueError("No analyses returned by unify_and_analyse_t2")
+
+            print(
+                f"✦ unify_and_analyse_t2: {len(analyses)} analyses, "
+                f"layout={parsed.get('layout', 'kpi-dashboard')}"
+            )
+
+            return {
+                "objective_summary": parsed.get("objective_summary", objective),
+                "tables":            [dataset_id],
+                "join_path":         [],
+                "analyses":          analyses,
+                "kpis":              parsed.get("kpis", []),
+                "layout":            parsed.get("layout", "kpi-dashboard"),
+                "token_usage":       token_usage,
+            }
+
+        except Exception as e:
+            print(f"⚠️ unify_and_analyse_t2 failed: {e}")
+            return {}
+
     def _validate_steps(self, steps: list, flow_type: str) -> list:
         """
         Post-parse guard: demote any step whose step_type is not allowed for
@@ -1566,6 +1819,167 @@ Example structure (adapt step types and counts per the SEQUENCING RULES above):
             print(f"⚠️ generate_analysis_path failed: {e}")
             return {}
 
+    def generate_analysis_path_t2(
+        self,
+        query: str,
+        schema_context: dict,
+        dataset_metadata: dict,
+        measure_stats: dict,
+        schema_columns: list,
+        dataset_id: str,
+        flow_type: str = "correlation",
+    ) -> dict:
+        """
+        SQL-native counterpart to generate_analysis_path() for Tier 2 datasets.
+
+        Key differences from generate_analysis_path():
+          - No in-memory DataFrame / no 3-row sample blocks.
+          - Chart steps carry `duckdb_sql` instead of `pandas_code`.
+          - x_column / y_column match the SQL result column aliases.
+          - metric_summary and insight_note steps are identical to Tier 1.
+          - Same flow_type sequencing rules (pareto / trend / correlation).
+
+        Returns the same shape as generate_analysis_path() — all downstream
+        step-loop code in the endpoints is unchanged.
+        Returns {} on failure.
+        """
+        datasets = schema_context.get("datasets", {})
+
+        # Schema block — no samples
+        table_blocks = []
+        for did, info in datasets.items():
+            descs = info.get("column_descriptions", {})
+            meta  = dataset_metadata.get(did, {})
+            col_parts = [
+                f"{c}: {descs[c]}" if c in descs else c
+                for c in info.get("columns", [])
+            ]
+            block  = f"TABLE: {info['name']}  [id: {did}]\n"
+            block += f"Columns: {', '.join(col_parts)}\n"
+            summary = meta.get("dataset_summary", "")
+            if summary:
+                block += f"Purpose: {summary}\n"
+            row_count = meta.get("row_count", 0)
+            if row_count:
+                block += f"Rows: {row_count:,}\n"
+            table_blocks.append(block)
+
+        tables_block = ("\n" + "=" * 60 + "\n").join(table_blocks)
+
+        # Measure stats block
+        stats_lines = []
+        for col, s in measure_stats.items():
+            stats_lines.append(
+                f"- {col}: sum={s['sum']:,.2f}, avg={s['mean']:,.2f}, "
+                f"min={s['min']:,.2f}, max={s['max']:,.2f}, count={s['count']:,}"
+            )
+        stats_block = "\n".join(stats_lines) if stats_lines else "None"
+
+        # Exact column list
+        col_names = [c["name"] for c in schema_columns if isinstance(c, dict) and "name" in c]
+        cols_block = ", ".join(col_names) if col_names else "(see schema above)"
+
+        prompt = f"""You are a senior data analyst and DuckDB SQL expert. A user asked: "{query}"
+
+{self._flow_preamble(flow_type)}
+Each step must build logically on the previous one.
+
+AVAILABLE COLUMNS (use ONLY these exact names in your SQL — view is named 'df'):
+{cols_block}
+
+TABLES:
+{"=" * 60}
+{tables_block}
+
+PRE-COMPUTED MEASURE STATISTICS (use these exact numbers for metric_summary KPI values):
+{stats_block}
+
+STEP TYPE LIBRARY:
+- metric_summary: Show the key metric as a KPI card. Use kpi_value (numeric from stats above), kpi_formatted (string with units/commas), kpi_delta (e.g. "-12% MoM" or null). No SQL needed.
+- dimension_breakdown: Group metric by a category. duckdb_sql must GROUP BY the category, ORDER BY metric DESC, LIMIT 50. Specify chart_type ("bar" or "pie"), x_column = category alias, y_column = metric alias.
+- time_comparison: Group metric by date/time. duckdb_sql uses DATE_TRUNC, GROUP BY 1, ORDER BY 1, LIMIT 500. chart_type = "line". x_column = date alias, y_column = metric alias.
+- driver_analysis: Find top contributing segments. duckdb_sql selects top N category values by metric sum, GROUP BY category, ORDER BY metric DESC, LIMIT 20. chart_type = "bar". x_column = category alias, y_column = metric alias.
+- insight_note: A 1-2 sentence conclusion connecting findings from previous steps. No SQL needed. Put text in "content" field.
+
+SQL RULES (must follow exactly):
+- View name is 'df' — always FROM df.
+- LIMIT applies ONLY to result rows. NEVER write FROM (SELECT * FROM df LIMIT N).
+- Always GROUP BY before LIMIT for aggregation queries.
+- x_column and y_column must exactly match the column aliases in your SELECT clause.
+
+{self._flow_sequencing_rules(flow_type)}
+
+Return ONLY valid JSON (no markdown fences, no extra text).
+Example structure (adapt step types per the SEQUENCING RULES above):
+{{
+  "narrative": "<one sentence framing the analysis>",
+  "analysis_path": [
+    {{
+      "step_id": 1,
+      "step_type": "metric_summary",
+      "title": "<short card title>",
+      "kpi_value": <number from stats>,
+      "kpi_formatted": "<formatted string>",
+      "kpi_delta": "<delta string or null>"
+    }},
+    {{
+      "step_id": 2,
+      "step_type": "dimension_breakdown",
+      "title": "<chart title>",
+      "duckdb_sql": "SELECT category_col, SUM(metric_col) AS metric_alias FROM df GROUP BY category_col ORDER BY metric_alias DESC LIMIT 50",
+      "chart_type": "bar",
+      "x_column": "category_col",
+      "y_column": "metric_alias"
+    }},
+    {{
+      "step_id": 3,
+      "step_type": "insight_note",
+      "title": "<insight title>",
+      "content": "<1-2 sentence conclusion referencing earlier steps>"
+    }}
+  ],
+  "reasoning": "<one sentence explaining the analytical chain>"
+}}"""
+
+        try:
+            response_text, token_usage = self.run_gemini_with_usage(
+                prompt, operation=f"Analysis Path T2 [{flow_type}]"
+            )
+            print(f"✦ generate_analysis_path_t2 [{flow_type}] tokens: {token_usage.get('totalTokens', 0)}")
+
+            cleaned = response_text.strip()
+            if "```json" in cleaned:
+                cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+            elif "```" in cleaned:
+                cleaned = cleaned.split("```")[1].strip()
+            else:
+                start = cleaned.find("{")
+                end   = cleaned.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    cleaned = cleaned[start:end + 1]
+
+            parsed = json.loads(cleaned)
+            steps  = parsed.get("analysis_path", [])
+            if not steps:
+                raise ValueError("No analysis_path steps returned by generate_analysis_path_t2")
+
+            steps = self._validate_steps(steps, flow_type)
+            print(
+                f"✦ generate_analysis_path_t2: {len(steps)} steps, "
+                f"types={[s.get('step_type') for s in steps]}"
+            )
+
+            return {
+                "narrative":     parsed.get("narrative", query),
+                "analysis_path": steps,
+                "reasoning":     parsed.get("reasoning", ""),
+                "token_usage":   token_usage,
+            }
+
+        except Exception as e:
+            print(f"⚠️ generate_analysis_path_t2 failed: {e}")
+            return {}
+
     def _build_chart_prompt_context(
         self,
         schema_context: dict,
@@ -1629,15 +2043,19 @@ Example structure (adapt step types and counts per the SEQUENCING RULES above):
         merged_cols_block = ""
         if merged_columns:
             merged_cols_block = (
-                "ACTUAL DATAFRAME COLUMNS "
-                "(variable 'df' has EXACTLY these columns — use only these names):\n"
+                "AUTHORITATIVE DATAFRAME COLUMNS "
+                "(variable 'df' has EXACTLY and ONLY these columns — ignore any other names above):\n"
                 + ", ".join(merged_columns)
                 + "\n\n"
             )
 
+        # Tables block first (rich schema + samples for context), then the
+        # authoritative merged_cols_block immediately before the pandas rules
+        # so the LLM associates the override with the rules that follow it.
         return (
-            f"{merged_cols_block}{suffix_block}"
-            f"TABLES:\n{'=' * 60}\n{tables_block}"
+            f"{suffix_block}"
+            f"TABLES:\n{'=' * 60}\n{tables_block}\n\n"
+            f"{merged_cols_block}"
         )
 
     def generate_single_chart_code(
@@ -2241,8 +2659,14 @@ Generate ONLY the code, no explanations:"""
                 result_cols   = None
             elif isinstance(raw_result, list) and raw_result:
                 result_type   = 'table'
-                result_data   = raw_result
-                result_cols   = list(raw_result[0].keys()) if isinstance(raw_result[0], dict) else None
+                if isinstance(raw_result[0], dict):
+                    result_data = raw_result
+                    result_cols = list(raw_result[0].keys())
+                else:
+                    # List of scalars — wrap each item in a dict so downstream
+                    # code always receives a list-of-dicts and can call .keys()
+                    result_data = [{"value": v} for v in raw_result]
+                    result_cols = ["value"]
             elif isinstance(raw_result, dict):
                 result_type   = 'table'
                 result_data   = [raw_result]
@@ -2308,6 +2732,280 @@ Generate ONLY the code, no explanations:"""
                 "has_table": False
             }
     
+    # =========================================================================
+    # Tier 2: DuckDB SQL generation and execution
+    # =========================================================================
+
+    def generate_duckdb_sql(
+        self,
+        user_query: str,
+        schema: List[Dict[str, Any]],
+        view_name: str,
+        row_count: int,
+    ) -> tuple:
+        """
+        Generate a DuckDB SQL query from a natural language question.
+
+        Args:
+            user_query: The user's question.
+            schema:     List of {name, type, col_type, description} dicts.
+            view_name:  The DuckDB view name that holds the dataset ('df' by default).
+            row_count:  Number of rows in the dataset (used for safety rules in prompt).
+
+        Returns:
+            (sql_string, token_usage_dict)
+        """
+        schema_block = "\n".join(
+            f"  - {c['name']} ({c.get('type', c.get('col_type', '?'))}, {c.get('col_type', 'unknown')})"
+            + (f": {c['description']}" if c.get("description") else "")
+            for c in schema
+        )
+
+        prompt = f"""You are a SQL analyst working with DuckDB.
+Write a DuckDB SQL query to answer the user's question.
+
+DATASET: Table/view named '{view_name}'
+SCHEMA:
+{schema_block}
+
+DATASET SIZE: {row_count:,} rows
+
+USER QUESTION: "{user_query}"
+
+RULES:
+- Use only the table name '{view_name}' (it is already registered as a DuckDB view)
+- Use standard DuckDB SQL syntax (supports STRPTIME, DATE_TRUNC, list_agg, etc.)
+- CRITICAL — LIMIT rules:
+  * NEVER write FROM (SELECT * FROM {view_name} LIMIT N) — this samples source rows and produces wrong totals on large datasets.
+  * LIMIT applies ONLY to the final result set (e.g. top-N category breakdowns).
+  * For scalar aggregations (single SUM, AVG, COUNT, etc.) that return one row: no LIMIT is needed.
+  * For grouped breakdowns: SELECT dim, AGG(measure) FROM {view_name} GROUP BY dim ORDER BY 2 DESC LIMIT 50
+  * For raw row queries: always add LIMIT 10000 to avoid returning millions of rows.
+- Always aggregate or filter — never SELECT * without a LIMIT
+- Return ONLY the SQL query, no explanations, no markdown fences
+"""
+
+        sql_text, token_usage = self.run_gemini_with_usage(prompt, operation="DuckDB SQL Generation")
+
+        # Strip markdown fences if Gemini added them
+        sql_clean = sql_text.strip()
+        if "```sql" in sql_clean:
+            sql_clean = sql_clean.split("```sql")[1].split("```")[0].strip()
+        elif "```" in sql_clean:
+            sql_clean = sql_clean.split("```")[1].split("```")[0].strip()
+
+        return sql_clean, token_usage
+
+    def _execute_via_duckdb(
+        self,
+        dataset_id: str,
+        sql: str,
+        user_query: str,
+        row_count: int,
+    ) -> Dict[str, Any]:
+        """
+        Validate and execute a DuckDB SQL query.  Returns a result dict in
+        the same shape as _execute_pandas_code() so the agent-query endpoint
+        can use one common formatter.
+
+        Args:
+            dataset_id: ID registered in DUCKDB_STORES.
+            sql:        DuckDB SQL query string.
+            user_query: Original user question (for result labelling).
+            row_count:  Dataset size used by validate_sql.
+
+        Returns:
+            Dict with: answer, success, code_steps, tabular_data, has_table,
+                       result_type, result_data, result_columns
+        """
+        from tier2_engine import validate_sql, execute_duckdb_query
+
+        # Validate before executing
+        is_valid, err_msg = validate_sql(sql, row_count)
+        if not is_valid:
+            return {
+                "answer": f"The generated SQL query was blocked by a safety rule: {err_msg}",
+                "success": False,
+                "code_steps": [sql],
+                "tabular_data": [],
+                "has_table": False,
+                "result_type": "text",
+                "result_data": None,
+                "result_columns": None,
+            }
+
+        try:
+            result_df = execute_duckdb_query(dataset_id, sql)
+
+            result_type = "table"
+            result_data = None
+            result_cols = None
+
+            if not result_df.empty:
+                import numpy as np
+                _cleaned = result_df.replace([np.inf, -np.inf], np.nan)
+                _cleaned = _cleaned.where(pd.notnull(_cleaned), None)
+                result_data = _cleaned.to_dict(orient="records")
+                result_cols = list(result_df.columns)
+
+                if len(result_df.columns) == 1 and len(result_df) == 1:
+                    result_type = "value"
+                    val = result_df.iloc[0, 0]
+                    result_data = float(val) if isinstance(val, (int, float)) else str(val)
+                    result_cols = None
+
+            answer = (
+                f"Based on your dataset, here are the results for '{user_query}':\n\n"
+                + result_df.to_string(index=False)
+            )
+
+            print("✅ DuckDB query executed successfully")
+            print(f"   Rows returned: {len(result_df)}")
+
+            return {
+                "answer": answer,
+                "success": True,
+                "reasoning_steps": ["✅ Executed DuckDB SQL on Parquet dataset"],
+                "code_steps": [sql],
+                "tabular_data": [],
+                "has_table": result_type == "table" and bool(result_data),
+                "result_type": result_type,
+                "result_data": result_data,
+                "result_columns": result_cols,
+                "result_df": result_df,
+            }
+
+        except Exception as exc:
+            print(f"❌ DuckDB execution failed: {exc}")
+            return {
+                "answer": f"The SQL query failed to execute: {exc}\n\nSQL: {sql}",
+                "success": False,
+                "code_steps": [sql],
+                "tabular_data": [],
+                "has_table": False,
+                "result_type": "text",
+                "result_data": None,
+                "result_columns": None,
+            }
+
+    def extract_chart_spec(self, query: str, schema_columns: list) -> dict:
+        """
+        Extract a chart specification from a natural-language query and column schema.
+
+        Returns a dict: {dimensions, measures, agg, chart_type} on success, or {} on failure.
+        Used by the Tier 2 agent paths to emit create_chart actions instead of text answers.
+        """
+        import json as _json
+        import re as _re
+
+        if not schema_columns:
+            return {}
+
+        col_list = "\n".join(
+            f"  - {c['name']} ({c.get('type', c.get('col_type', '?'))})"
+            for c in schema_columns
+        )
+        prompt = (
+            f"You are a chart spec extractor. Given the query and column list, return ONLY valid JSON.\n"
+            f"Query: {query}\n"
+            f"Columns:\n{col_list}\n\n"
+            f'Return exactly this JSON shape (no markdown, no explanation):\n'
+            f'{{"dimensions": ["col_name"], "measures": ["col_name"], "agg": "sum", "chart_type": "bar"}}\n\n'
+            f"Rules:\n"
+            f"- dimensions: categorical / string columns used as labels\n"
+            f"- measures: numeric columns to aggregate\n"
+            f"- agg: one of sum | avg | count\n"
+            f"- chart_type: one of bar | line | pie | scatter\n"
+            f"- If you cannot determine dimensions or measures, return {{}}"
+        )
+        try:
+            response = self.model.generate_content(prompt)
+            text = response.text.strip()
+            m = _re.search(r'\{.*\}', text, _re.DOTALL)
+            if not m:
+                return {}
+            spec = _json.loads(m.group())
+            if not spec.get("dimensions") or not spec.get("measures"):
+                return {}
+            return spec
+        except Exception as exc:
+            print(f"⚠️ extract_chart_spec failed: {exc}")
+            return {}
+
+    def generate_transform_duckdb_sql(
+        self,
+        transform_request: str,
+        parent_chart_context: dict,
+        schema_columns: list,
+        view_name: str = "df",
+    ) -> dict:
+        """
+        Generate DuckDB SQL for a chart transform on a Tier 2 Parquet dataset.
+
+        Mirrors generate_transform_code() but produces SQL instead of pandas code so
+        the full Parquet is aggregated via DuckDB rather than a 100k-row sample.
+
+        Returns {sql, dimensions, measures, chart_type, title, token_usage} or {} on failure.
+        """
+        import json as _j
+        import re as _r
+
+        if not schema_columns:
+            return {}
+
+        parent_dims  = parent_chart_context.get("dimensions", [])
+        parent_meas  = parent_chart_context.get("measures", [])
+        parent_title = parent_chart_context.get("title", "")
+        col_list = "\n".join(
+            f"  - {c['name']} ({c.get('type', c.get('col_type', '?'))})"
+            for c in schema_columns
+        )
+
+        prompt = (
+            f"You are a DuckDB SQL analyst. The user wants to transform an existing chart.\n\n"
+            f"EXISTING CHART: \"{parent_title}\"\n"
+            f"  Dimensions (X-axis / GROUP BY): {parent_dims}\n"
+            f"  Measures (Y-axis / aggregates): {parent_meas}\n\n"
+            f"DATASET TABLE/VIEW: '{view_name}'\n"
+            f"COLUMNS:\n{col_list}\n\n"
+            f"USER TRANSFORM REQUEST: \"{transform_request}\"\n\n"
+            f"RULES:\n"
+            f"- Keep {parent_dims} as the GROUP BY dimension UNLESS the user explicitly requests a different grouping.\n"
+            f"- You MAY add, change, or remove measure columns (aggregates in SELECT).\n"
+            f"- Use DuckDB SQL only. Reference the table/view as '{view_name}'.\n"
+            f"- Always end with ORDER BY the first measure DESC and LIMIT 500.\n"
+            f"- Use exact column names from the COLUMNS list above.\n\n"
+            f"Return ONLY valid JSON — no markdown, no explanation:\n"
+            f'{{ "sql": "SELECT ...", "dimensions": ["col"], "measures": ["col1","col2"], '
+            f'"chart_type": "bar", "title": "Descriptive chart title" }}'
+        )
+
+        try:
+            response = self.model.generate_content(prompt)
+            text = response.text.strip()
+            m = _r.search(r'\{.*\}', text, _r.DOTALL)
+            if not m:
+                print("generate_transform_duckdb_sql: no JSON found in response")
+                return {}
+            spec = _j.loads(m.group())
+            if not spec.get("sql"):
+                print("generate_transform_duckdb_sql: JSON missing 'sql' key")
+                return {}
+            try:
+                usage = response.usage_metadata
+                spec["token_usage"] = {
+                    "inputTokens":  usage.prompt_token_count,
+                    "outputTokens": usage.candidates_token_count,
+                    "totalTokens":  usage.total_token_count,
+                }
+            except Exception:
+                spec["token_usage"] = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}
+            print(f"generate_transform_duckdb_sql: SQL={spec['sql'][:120]}...")
+            return spec
+        except Exception as exc:
+            print(f"generate_transform_duckdb_sql failed: {exc}")
+            return {}
+
     def _needs_refinement(self, user_query: str) -> bool:
         """
         Query Classifier for Conditional Refinement
@@ -2958,11 +3656,29 @@ LAYOUT RULES:
             # Get example values for KPI
             m1_sum = measure_stats.get(m1, {}).get('sum', 0)
             m2_avg = measure_stats.get(m2, {}).get('mean', 0)
-            
+
+            # Build multi-dataset context so the planner knows which dataset to target
+            from app import DATASET_METADATA as _DM
+            available_datasets_block = ""
+            _all_ds = all_datasets or {}
+            if len(_all_ds) > 1:
+                available_datasets_block = "\nAVAILABLE DATASETS (choose the most relevant for each chart):\n"
+                for _did, _df in _all_ds.items():
+                    if _DM.get(_did, {}).get("is_ephemeral"):
+                        continue
+                    _name = _DM.get(_did, {}).get("dataset_name") or _DM.get(_did, {}).get("filename") or _did[:8]
+                    _cols = list(_df.columns)[:20]
+                    available_datasets_block += f'- id="{_did}" name="{_name}" cols={_cols}\n'
+                available_datasets_block += (
+                    f'\nACTIVE DATASET for this query: id="{dataset_id}" '
+                    f'(use this as dataset_id in create_chart unless user explicitly asks about a different dataset)\n'
+                )
+
             prompt = f"""You are an AI data analysis agent with spatial reasoning capabilities. Generate 1-5 actions based on user query.
 
 {mode_instructions}
 {enhanced_context}
+{available_datasets_block}
 {spatial_context}
 {annotation_context}
 {selection_context}
@@ -3016,7 +3732,7 @@ CHART TYPE SELECTION (hint only — backend may override based on computed resul
 - 1 dimension + 3-5 measures → chartType: "multi_series_bar"
 
 ACTION SCHEMAS:
-1. create_chart: {{"type": "create_chart", "user_request": "plain English chart description", "dimensions": ["hint_dim"], "measures": ["hint_measure"], "chartType": "bar", "position": "center", "reasoning": "why"}}
+1. create_chart: {{"type": "create_chart", "user_request": "plain English chart description", "dataset_id": "<id from AVAILABLE DATASETS>", "dimensions": ["hint_dim"], "measures": ["hint_measure"], "chartType": "bar", "position": "center", "reasoning": "why"}}
 2. create_kpi: {{"type": "create_kpi", "query": "description", "value": 12345.67, "formatted_value": "12,345.67", "explanation": "brief explanation", "position": "center", "reasoning": "why"}}
 3. create_dashboard: {{"type": "create_dashboard", "dashboardType": "sales|executive|operations|analysis|general", "layoutStrategy": "grid|hero|flow|comparison|kpi-dashboard", "elements": [{{"type": "chart|kpi|insight", "user_request": "plain English chart description", "dimensions": ["hint"], "measures": ["hint"], "chartType": "bar", "reasoning": "why"}}], "reasoning": "overall reasoning"}}
 4. ai_query: {{"type": "ai_query", "query": "analytical question", "position": "center", "reasoning": "why"}}

@@ -5,3 +5,10 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
+    # Tier 2 DuckDB Parquet storage.
+    # Attach a Render Persistent Disk at /data/dfuse_parquet and set the env var below.
+    # Without this, files land in /tmp (ephemeral — lost on redeploy).
+    # Locally, the default is backend/dfuse_parquet/ (project-relative, always persistent).
+    envVars:
+      - key: DFUSE_PARQUET_DIR
+        value: /data/dfuse_parquet   # ← requires a Render Persistent Disk attached at /data

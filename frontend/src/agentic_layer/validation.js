@@ -13,6 +13,8 @@ export const CreateChartActionSchema = z.object({
   type: z.literal(ACTION_TYPES.CREATE_CHART),
   // user_request drives /smart-chart — must be preserved through validation
   user_request: z.string().optional(),
+  // dataset_id pins the chart to a specific dataset (forwarded to /smart-chart)
+  dataset_id: z.string().optional(),
   // dimensions/measures are now hint fields when user_request is present
   dimensions: z.array(z.string()).optional(),
   measures: z.array(z.string()).optional(),
