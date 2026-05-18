@@ -9,3 +9,4 @@ venv/
 *.log
 dfuse_parquet/
 dfuse_uploads/
+local_store.json
