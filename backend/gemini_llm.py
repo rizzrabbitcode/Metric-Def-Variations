@@ -178,7 +178,22 @@ def _strip_gemma_thinking(text: str) -> str:
     if not stripped:
         stripped = text.strip()
 
-    # Step 2: extract outermost JSON object by brace-depth matching
+    # Step 2a: extract outermost JSON array by bracket-depth matching
+    # Must be checked before object matching — metric extraction and similar
+    # prompts return arrays ([{...}, {...}]), not objects ({...}).
+    bracket_start = stripped.find('[')
+    brace_start_for_array = stripped.find('{')
+    if bracket_start != -1 and (brace_start_for_array == -1 or bracket_start < brace_start_for_array):
+        depth = 0
+        for i, ch in enumerate(stripped[bracket_start:], start=bracket_start):
+            if ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth == 0:
+                    return stripped[bracket_start:i + 1]
+
+    # Step 2b: extract outermost JSON object by brace-depth matching
     brace_start = stripped.find('{')
     if brace_start != -1:
         depth = 0
@@ -210,8 +225,10 @@ GEMMA_SAFE_OPERATIONS = {
     "Result Refinement",
     "Chart Insights",
     "Relationship Enrichment",
-    "Dataset Analysis",       # CSV upload — semantic column/summary descriptions
-    "Batch Analysis",         # Multi-CSV upload — dataset summaries + relationship labels
+    "Dataset Analysis",           # CSV upload — semantic column/summary descriptions
+    "Batch Analysis",             # Multi-CSV upload — dataset summaries + relationship labels
+    "Metric Extraction",          # Bulk auto-generate KPIs from schema columns
+    "Single Metric Generation",   # AI input field — generate 1 targeted metric from description
     "Config Test",            # API key validation only — no primary quota needed
     "AI-Assisted Fusion",     # Chart merge — selects best variable combo (pure reasoning)
     "Chart Suggestions",      # Recommends chart variables from dataset schema + user goal
@@ -4258,18 +4275,23 @@ Rules:
         dataset_name: str,
         dataset_summary: str,
         columns: list,
+        description: str = "",
     ) -> dict:
         """
         Semantic Layer v2 — Metric Extraction (Gemma-routed).
 
         Given column metadata from DATASET_METADATA, asks Gemma to produce
-        3-6 business metric definitions using standard SQL aggregate expressions
+        business metric definitions using standard SQL aggregate expressions
         (SUM, AVG, MIN, MAX, COUNT). Returns a list of metric dicts and token usage.
+
+        When `description` is provided, generates exactly 1 metric targeted at
+        the user's description instead of the generic 3-6 KPI bulk mode.
 
         Args:
             dataset_name:    Human-readable name of the dataset
             dataset_summary: AI-generated dataset purpose paragraph
             columns:         List of {name, type/col_type, description} dicts
+            description:     Optional user description for a single targeted metric
 
         Returns:
             {
@@ -4299,7 +4321,18 @@ Rules:
 
         summary_block = f"\nDataset purpose: {dataset_summary}" if dataset_summary else ""
 
-        prompt = f"""You are a business intelligence analyst. Given column metadata for a dataset, produce 3-6 meaningful business metric definitions.
+        if description:
+            task_line = f'The user wants exactly 1 metric described as: "{description}". Produce only that metric as a JSON array with exactly 1 element.'
+            count_rule = "1. Output ONLY a raw JSON array with exactly 1 object — no markdown fences, no explanation, no extra text."
+            example_note = f'\nThe metric must directly correspond to: "{description}"'
+            operation_label = "Single Metric Generation"
+        else:
+            task_line = "Given column metadata for a dataset, produce 3-6 meaningful business metric definitions."
+            count_rule = "1. Output ONLY a raw JSON array — no markdown fences, no explanation, no extra text."
+            example_note = ""
+            operation_label = "Metric Extraction"
+
+        prompt = f"""You are a business intelligence analyst. {task_line}
 {summary_block}
 
 Dataset: {dataset_name}
@@ -4307,13 +4340,13 @@ Columns:
 {cols_block}
 
 Rules:
-1. Output ONLY a raw JSON array — no markdown fences, no explanation, no extra text.
+{count_rule}
 2. Use standard SQL aggregate expressions: SUM(col), AVG(col), MIN(col), MAX(col), COUNT(col), COUNT(*).
-3. Combine aggregates with arithmetic: (SUM(a) + SUM(b)) / SUM(c)
+3. Combine aggregates with arithmetic when needed: (SUM(a) + SUM(b)) / SUM(c)
 4. Only use column names that appear in the list above.
 5. "format" must be one of: number, currency, percentage, decimal.
 6. Focus on metrics a business user would actually track (KPIs, rates, totals).
-7. Do not define trivial metrics like SUM(id).
+7. Do not define trivial metrics like SUM(id).{example_note}
 
 Example output:
 [
@@ -4324,7 +4357,7 @@ Example output:
 Output the JSON array now:"""
 
         try:
-            raw, token_usage = self.run_gemini_with_usage(prompt, operation="Metric Extraction")
+            raw, token_usage = self.run_gemini_with_usage(prompt, operation=operation_label)
             raw = raw.strip()
             if raw.startswith("```"):
                 import re as _re
@@ -4348,7 +4381,7 @@ Output the JSON array now:"""
                     "format": m.get("format", "number"),
                     "source": "ai",
                 })
-            print(f"✅ Metric extraction: {len(metrics)} metrics generated for '{dataset_name}'")
+            print(f"✅ Metric extraction: {len(metrics)} metrics generated for '{dataset_name}'" + (f" (description: \"{description}\")" if description else ""))
             return {"metrics": metrics, "token_usage": token_usage}
         except Exception as exc:
             print(f"⚠️ generate_metrics_from_schema failed: {exc}")

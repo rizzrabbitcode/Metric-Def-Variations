@@ -1050,6 +1050,7 @@ async def auto_generate_schema_metrics(schema_id: str, request: Request):
     api_key = body.get("api_key") or ""
     model_name = body.get("model") or "gemini-2.5-flash"
     gemma_model = body.get("gemma_model") or ""
+    description = body.get("description") or ""
 
     rec = _get_schema_record(schema_id)
     if not rec:
@@ -1093,13 +1094,17 @@ async def auto_generate_schema_metrics(schema_id: str, request: Request):
         dataset_name=str(dataset_name),
         dataset_summary=str(dataset_summary),
         columns=columns,
+        description=description,
     )
     metrics = result.get("metrics") or []
 
-    _save_metrics_to_schema(schema_id, metrics)
-
-    if target_did and target_did in DATASET_METADATA:
-        DATASET_METADATA[target_did]["metrics"] = metrics
+    # Only overwrite persisted metrics for bulk generation; single-metric
+    # requests (description present) return the result without clobbering
+    # the full saved metrics list.
+    if not description:
+        _save_metrics_to_schema(schema_id, metrics)
+        if target_did and target_did in DATASET_METADATA:
+            DATASET_METADATA[target_did]["metrics"] = metrics
 
     return {
         "schema_id": schema_id,

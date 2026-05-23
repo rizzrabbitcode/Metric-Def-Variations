@@ -13,6 +13,13 @@ const FORMAT_LABELS = {
   decimal: 'Decimal',
 };
 
+const FORMAT_SYMBOLS = {
+  number: '#',
+  currency: '$',
+  percentage: '%',
+  decimal: '.0',
+};
+
 function SourceBadge({ source }) {
   return (
     <span
@@ -64,13 +71,11 @@ function MetricCard({
   datasetId,
   onUpdate,
   onDelete,
-  apiKey,
-  gemmaModel,
+  isNew,
 }) {
+  const [mode, setMode] = useState(isNew ? 'edit' : 'view');
   const [validating, setValidating] = useState(false);
   const [validationError, setValidationError] = useState('');
-  const [testResult, setTestResult] = useState(null);
-  const [testing, setTesting] = useState(false);
   const debounceRef = useRef(null);
   const textareaRef = useRef(null);
 
@@ -108,7 +113,6 @@ function MetricCard({
 
   const handleExpressionChange = (val) => {
     onUpdate({ expression: val });
-    setTestResult(null);
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => validate(val), 400);
   };
@@ -130,58 +134,150 @@ function MetricCard({
     }, 0);
   };
 
-  const handleTest = async () => {
-    if (!datasetId || !metric.expression.trim()) return;
-    setTesting(true);
-    setTestResult(null);
-    try {
-      const res = await fetch(`${API}/expression/evaluate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expression: metric.expression,
-          dataset_id: datasetId,
-        }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setTestResult({ value: data.result, error: null });
-      } else {
-        setTestResult({ value: null, error: data.detail || 'Evaluation failed' });
-      }
-    } catch (e) {
-      setTestResult({ value: null, error: e.message });
-    } finally {
-      setTesting(false);
-    }
-  };
+  /* ── VIEW MODE ─────────────────────────────────────────────────────── */
+  if (mode === 'view') {
+    return (
+      <div
+        style={{
+          background: '#fff',
+          border: '1px solid #e5e7eb',
+          borderRadius: '10px',
+          padding: '14px 16px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+          boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
+        }}
+      >
+        {/* Top row: name + badges + actions */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <span
+            style={{
+              flex: 1,
+              fontSize: '14px',
+              fontWeight: 700,
+              color: '#111827',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {metric.name || 'Untitled Metric'}
+          </span>
 
-  const formatTestResult = (val) => {
-    if (val === null || val === undefined) return '—';
-    const n = Number(val);
-    if (isNaN(n)) return String(val);
-    switch (metric.format) {
-      case 'percentage': return `${(n * 100).toFixed(2)}%`;
-      case 'currency': return `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-      case 'decimal': return n.toFixed(4);
-      default: return n.toLocaleString();
-    }
-  };
+          {/* Format type badge */}
+          <span
+            style={{
+              fontSize: '10px',
+              fontWeight: 600,
+              padding: '2px 7px',
+              borderRadius: '10px',
+              background: '#f3f4f6',
+              color: '#374151',
+              flexShrink: 0,
+            }}
+          >
+            {FORMAT_SYMBOLS[metric.format] || '#'} {FORMAT_LABELS[metric.format] || metric.format}
+          </span>
 
+          <SourceBadge source={metric.source} />
+          {metric.adherence?.status && (
+            <AdherenceBadge
+              status={metric.adherence.status}
+              canonicalValue={metric.adherence.canonicalValue}
+            />
+          )}
+
+          {/* Edit icon */}
+          <button
+            onClick={() => setMode('edit')}
+            title="Edit metric"
+            style={{
+              background: 'none',
+              border: 'none',
+              cursor: 'pointer',
+              color: '#9ca3af',
+              padding: '2px 4px',
+              borderRadius: '4px',
+              lineHeight: 1,
+              fontSize: '13px',
+              display: 'flex',
+              alignItems: 'center',
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+            </svg>
+          </button>
+
+          {/* Delete icon */}
+          <button
+            onClick={onDelete}
+            title="Delete metric"
+            style={{
+              background: 'none',
+              border: 'none',
+              cursor: 'pointer',
+              color: '#9ca3af',
+              fontSize: '17px',
+              padding: '0 2px',
+              lineHeight: 1,
+            }}
+          >
+            ×
+          </button>
+        </div>
+
+        {/* Expression block */}
+        <div
+          style={{
+            fontFamily: 'monospace',
+            fontSize: '13px',
+            color: '#1f2937',
+            background: '#f9fafb',
+            border: '1px solid #e5e7eb',
+            borderRadius: '7px',
+            padding: '8px 10px',
+            wordBreak: 'break-all',
+            minHeight: '36px',
+          }}
+        >
+          {metric.expression || <span style={{ color: '#d1d5db' }}>No expression defined</span>}
+        </div>
+
+        {/* Description */}
+        {metric.description && (
+          <p
+            style={{
+              margin: 0,
+              fontSize: '12px',
+              color: '#6b7280',
+              lineHeight: 1.5,
+            }}
+          >
+            {metric.description}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  /* ── EDIT MODE ─────────────────────────────────────────────────────── */
   return (
     <div
       style={{
         background: '#fff',
-        border: '1px solid #e5e7eb',
+        border: '1px solid #6366f133',
         borderRadius: '10px',
         padding: '14px 16px',
         display: 'flex',
         flexDirection: 'column',
         gap: '10px',
-        boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
+        boxShadow: '0 1px 6px rgba(99,102,241,0.08)',
       }}
     >
-      {/* Row 1: name + badges + delete */}
+      {/* Row 1: name + badges + done + delete */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
         <input
           value={metric.name}
@@ -215,6 +311,25 @@ function MetricCard({
             <option key={f} value={f}>{FORMAT_LABELS[f]}</option>
           ))}
         </select>
+
+        {/* Done button */}
+        <button
+          onClick={() => setMode('view')}
+          title="Done editing"
+          style={{
+            fontSize: '11px',
+            fontWeight: 600,
+            padding: '3px 10px',
+            borderRadius: '6px',
+            border: '1px solid #6366f1',
+            background: '#6366f1',
+            color: '#fff',
+            cursor: 'pointer',
+          }}
+        >
+          Done
+        </button>
+
         <button
           onClick={onDelete}
           title="Delete metric"
@@ -345,52 +460,24 @@ function MetricCard({
           width: '100%',
         }}
       />
-
-      {/* Row 4: Test button + result */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-        <button
-          onClick={handleTest}
-          disabled={testing || !datasetId || !metric.expression.trim() || !!validationError}
-          style={{
-            fontSize: '12px',
-            padding: '4px 12px',
-            borderRadius: '6px',
-            border: '1px solid #d1d5db',
-            background: '#f3f4f6',
-            color: '#374151',
-            cursor: testing || !datasetId ? 'not-allowed' : 'pointer',
-            opacity: testing || !datasetId ? 0.6 : 1,
-          }}
-        >
-          {testing ? 'Testing…' : '▶ Test'}
-        </button>
-        {testResult && (
-          <span
-            style={{
-              fontSize: '13px',
-              fontWeight: 600,
-              color: testResult.error ? '#ef4444' : '#16a34a',
-              fontFamily: testResult.error ? 'inherit' : 'monospace',
-            }}
-          >
-            {testResult.error
-              ? `✗ ${testResult.error}`
-              : `= ${formatTestResult(testResult.value)}`}
-          </span>
-        )}
-      </div>
     </div>
   );
 }
 
 export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
-  const { apiKey, gemmaModel } = useConfig();
+  const { apiKey, gemmaModel, updateTokenUsage } = useConfig();
   const [metrics, setMetrics] = useState([]);
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [toast, setToast] = useState('');
+
+  // AI add metric input state
+  const [showAddPanel, setShowAddPanel] = useState(false);
+  const [aiInput, setAiInput] = useState('');
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const aiInputRef = useRef(null);
 
   const showToast = (msg) => {
     setToast(msg);
@@ -407,6 +494,13 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
       .finally(() => setLoading(false));
   }, [schemaId]);
 
+  // Focus the AI input when the panel opens
+  useEffect(() => {
+    if (showAddPanel && aiInputRef.current) {
+      aiInputRef.current.focus();
+    }
+  }, [showAddPanel]);
+
   const handleAutoGenerate = async () => {
     if (!schemaId) return;
     setGenerating(true);
@@ -420,6 +514,7 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
       if (res.ok) {
         setMetrics(data.metrics || []);
         showToast(`Generated ${(data.metrics || []).length} metrics`);
+        if (data.token_usage) updateTokenUsage(data.token_usage);
       } else {
         showToast(data.detail || 'Auto-generate failed');
       }
@@ -455,9 +550,8 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
     }
   };
 
-  const handleAddMetric = () => {
+  const handleAddManual = () => {
     setMetrics((prev) => [
-      ...prev,
       {
         id: uuidv4(),
         name: 'New Metric',
@@ -465,8 +559,43 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
         description: '',
         format: 'number',
         source: 'user',
+        isNew: true,
       },
+      ...prev,
     ]);
+    setShowAddPanel(false);
+    setAiInput('');
+  };
+
+  const handleAiGenerate = async () => {
+    if (!schemaId || !aiInput.trim()) return;
+    setAiGenerating(true);
+    try {
+      const res = await fetch(`${API}/schemas/${schemaId}/metrics/auto-generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_key: apiKey,
+          gemma_model: gemmaModel,
+          description: aiInput.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.metrics?.length > 0) {
+        const first = { ...data.metrics[0], id: uuidv4(), isNew: true };
+        setMetrics((prev) => [first, ...prev]);
+        showToast(`Added "${first.name}"`);
+        if (data.token_usage) updateTokenUsage(data.token_usage);
+        setShowAddPanel(false);
+        setAiInput('');
+      } else {
+        showToast(data.detail || 'Could not generate metric');
+      }
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      setAiGenerating(false);
+    }
   };
 
   const handleUpdateMetric = (id, patch) => {
@@ -511,14 +640,17 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
           {generating ? 'Generating…' : '✦ Auto-generate'}
         </button>
         <button
-          onClick={handleAddMetric}
+          onClick={() => {
+            setShowAddPanel((v) => !v);
+            setAiInput('');
+          }}
           style={{
             fontSize: '12px',
             padding: '5px 13px',
             borderRadius: '7px',
-            border: '1px solid #d1d5db',
-            background: '#f9fafb',
-            color: '#374151',
+            border: showAddPanel ? '1px solid #6366f1' : '1px solid #d1d5db',
+            background: showAddPanel ? '#eef2ff' : '#f9fafb',
+            color: showAddPanel ? '#6366f1' : '#374151',
             cursor: 'pointer',
             fontWeight: 600,
           }}
@@ -545,6 +677,99 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
           </button>
         )}
       </div>
+
+      {/* AI Add Metric Panel */}
+      {showAddPanel && (
+        <div
+          style={{
+            background: '#fafafa',
+            border: '1px solid #e0e7ff',
+            borderRadius: '10px',
+            padding: '12px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
+          <div style={{ fontSize: '12px', fontWeight: 600, color: '#6366f1' }}>
+            ✦ Describe your metric and let AI write the expression
+          </div>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <input
+              ref={aiInputRef}
+              value={aiInput}
+              onChange={(e) => setAiInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && aiInput.trim()) handleAiGenerate();
+                if (e.key === 'Escape') { setShowAddPanel(false); setAiInput(''); }
+              }}
+              placeholder="e.g. Total shipping cost as % of declared value"
+              style={{
+                flex: 1,
+                fontSize: '13px',
+                padding: '7px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '7px',
+                outline: 'none',
+                color: '#111827',
+                background: '#fff',
+              }}
+            />
+            <button
+              onClick={handleAiGenerate}
+              disabled={aiGenerating || !aiInput.trim() || !schemaId}
+              style={{
+                fontSize: '12px',
+                fontWeight: 600,
+                padding: '7px 14px',
+                borderRadius: '7px',
+                border: '1px solid #6366f1',
+                background: aiGenerating || !aiInput.trim() ? '#f3f4f6' : '#6366f1',
+                color: aiGenerating || !aiInput.trim() ? '#9ca3af' : '#fff',
+                cursor: aiGenerating || !aiInput.trim() ? 'not-allowed' : 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              {aiGenerating ? 'Generating…' : '✦ Generate'}
+            </button>
+            <button
+              onClick={handleAddManual}
+              style={{
+                fontSize: '12px',
+                fontWeight: 600,
+                padding: '7px 14px',
+                borderRadius: '7px',
+                border: '1px solid #d1d5db',
+                background: '#fff',
+                color: '#374151',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              Manual
+            </button>
+            <button
+              onClick={() => { setShowAddPanel(false); setAiInput(''); }}
+              title="Close"
+              style={{
+                background: 'none',
+                border: 'none',
+                cursor: 'pointer',
+                color: '#9ca3af',
+                fontSize: '18px',
+                lineHeight: 1,
+                padding: '0 2px',
+                flexShrink: 0,
+              }}
+            >
+              ×
+            </button>
+          </div>
+          <div style={{ fontSize: '11px', color: '#9ca3af' }}>
+            Press <kbd style={{ background: '#f3f4f6', border: '1px solid #e5e7eb', borderRadius: '3px', padding: '1px 4px', fontSize: '10px' }}>Enter</kbd> to generate · <kbd style={{ background: '#f3f4f6', border: '1px solid #e5e7eb', borderRadius: '3px', padding: '1px 4px', fontSize: '10px' }}>Esc</kbd> to close
+          </div>
+        </div>
+      )}
 
       {/* Metrics description */}
       <p style={{ margin: 0, fontSize: '12px', color: '#6b7280', lineHeight: 1.5 }}>
@@ -592,8 +817,7 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
           datasetId={datasetId}
           onUpdate={(patch) => handleUpdateMetric(metric.id, patch)}
           onDelete={() => handleDeleteMetric(metric.id)}
-          apiKey={apiKey}
-          gemmaModel={gemmaModel}
+          isNew={metric.isNew}
         />
       ))}
 
@@ -611,7 +835,6 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
             fontSize: '13px',
             boxShadow: '0 4px 12px rgba(0,0,0,0.2)',
             zIndex: 9999,
-            animation: 'fadeIn 0.2s ease',
           }}
         >
           {toast}
