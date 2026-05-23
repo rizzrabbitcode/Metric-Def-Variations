@@ -29,7 +29,8 @@ export class KPIShape extends BaseBoxShapeUtil {
     error: T.string,           // error message if calculation failed
     apiKey: T.string,          // Gemini API key
     model: T.string,           // Gemini model
-    isNewlyCreated: T.boolean  // Highlight animation
+    isNewlyCreated: T.boolean,  // Highlight animation
+    adherence: T.any,           // { status, canonicalValue, metricName } from adherence check
   };
 
   getDefaultProps() {
@@ -47,7 +48,8 @@ export class KPIShape extends BaseBoxShapeUtil {
       error: '',
       apiKey: '',
       model: 'gemini-2.5-flash',
-      isNewlyCreated: false
+      isNewlyCreated: false,
+      adherence: null,
     };
   }
 
@@ -87,7 +89,8 @@ export class KPIShape extends BaseBoxShapeUtil {
         error,
         apiKey,
         model,
-        isNewlyCreated
+        isNewlyCreated,
+        adherence,
       } = shape.props;
       
       // Add animation class if newly created
@@ -480,6 +483,30 @@ export class KPIShape extends BaseBoxShapeUtil {
                   wordBreak: 'break-word'
                 }}>
                   {explanation}
+                </div>
+              )}
+
+              {/* Adherence badge (Semantic Layer v2) */}
+              {adherence && adherence.status && (
+                <div
+                  title={
+                    adherence.status === 'verified'
+                      ? `Verified: matches canonical formula for "${adherence.metricName}" (${adherence.canonicalValue})`
+                      : `Review: AI value may differ from canonical formula for "${adherence.metricName}" (expected ≈${adherence.canonicalValue})`
+                  }
+                  style={{
+                    marginTop: '6px',
+                    fontSize: '10px',
+                    fontWeight: 600,
+                    padding: '2px 8px',
+                    borderRadius: '10px',
+                    background: adherence.status === 'verified' ? '#16a34a22' : '#d9770622',
+                    color: adherence.status === 'verified' ? '#16a34a' : '#d97706',
+                    cursor: 'help',
+                    display: 'inline-block',
+                  }}
+                >
+                  {adherence.status === 'verified' ? '✓ Verified' : '⚠ Review'}
                 </div>
               )}
             </div>

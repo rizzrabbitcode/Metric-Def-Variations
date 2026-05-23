@@ -962,6 +962,152 @@ def _norm_upload_filename(name: str) -> str:
     return s
 
 
+# ─── Semantic Layer v2 — Metrics Endpoints ────────────────────────────────────
+
+def _get_schema_record(schema_id: str) -> dict:
+    """Load a schema record from Supabase or the local store."""
+    if supabase:
+        try:
+            res = supabase.table("schemas").select("*").eq("id", schema_id).execute()
+            if res.data:
+                return res.data[0]
+        except Exception:
+            pass
+    local = _local_store.get("schemas", {}).get(schema_id)
+    if local:
+        return local
+    return None
+
+
+def _save_metrics_to_schema(schema_id: str, metrics: list) -> bool:
+    """Persist updated metrics array into library_snapshot for the given schema."""
+    if supabase:
+        try:
+            rec = supabase.table("schemas").select("library_snapshot").eq("id", schema_id).execute()
+            snap = (rec.data[0].get("library_snapshot") or {}) if rec.data else {}
+            snap["metrics"] = metrics
+            supabase.table("schemas").update({"library_snapshot": snap}).eq("id", schema_id).execute()
+            return True
+        except Exception as exc:
+            print(f"⚠️ _save_metrics_to_schema (supabase): {exc}")
+
+    # Local store fallback
+    schemas = _local_store.setdefault("schemas", {})
+    if schema_id in schemas:
+        snap = schemas[schema_id].get("library_snapshot") or {}
+        snap["metrics"] = metrics
+        schemas[schema_id]["library_snapshot"] = snap
+        _save_local_store(_local_store)
+        return True
+    return False
+
+
+@app.get("/schemas/{schema_id}/metrics")
+async def get_schema_metrics(schema_id: str):
+    """Return the metrics array stored in library_snapshot for a schema."""
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schema not found")
+    snap = rec.get("library_snapshot") or {}
+    return {"schema_id": schema_id, "metrics": snap.get("metrics") or []}
+
+
+@app.put("/schemas/{schema_id}/metrics")
+async def put_schema_metrics(schema_id: str, request: Request):
+    """Replace the full metrics array for a schema."""
+    body = await request.json()
+    metrics = body.get("metrics", [])
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schema not found")
+    saved = _save_metrics_to_schema(schema_id, metrics)
+    if not saved:
+        raise HTTPException(status_code=500, detail="Failed to persist metrics")
+    # Also push into live DATASET_METADATA so the agent picks it up immediately
+    snap = (rec.get("library_snapshot") or {})
+    source_fn = snap.get("source_filename", "")
+    for did, meta in DATASET_METADATA.items():
+        fname = meta.get("filename") or meta.get("dataset_name") or ""
+        if _norm_upload_filename(fname) == _norm_upload_filename(source_fn):
+            meta["metrics"] = metrics
+            break
+    return {"schema_id": schema_id, "metrics": metrics, "saved": True}
+
+
+@app.post("/schemas/{schema_id}/metrics/auto-generate")
+async def auto_generate_schema_metrics(schema_id: str, request: Request):
+    """
+    Auto-generate business metrics for a single-CSV schema using Gemma.
+    Loads column metadata from DATASET_METADATA or library_snapshot, calls
+    generate_metrics_from_schema(), saves the result, and returns it.
+    """
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+
+    api_key = body.get("api_key") or ""
+    model_name = body.get("model") or "gemini-2.5-flash"
+    gemma_model = body.get("gemma_model") or ""
+
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schema not found")
+
+    snap = rec.get("library_snapshot") or {}
+    dataset_name = rec.get("name") or snap.get("source_filename") or "Dataset"
+
+    # Gather column info from live DATASET_METADATA first, fall back to snapshot
+    columns = []
+    dataset_summary = ""
+    source_fn = snap.get("source_filename", "")
+    target_did = None
+
+    for did, meta in DATASET_METADATA.items():
+        fname = meta.get("filename") or meta.get("dataset_name") or ""
+        if _norm_upload_filename(fname) == _norm_upload_filename(source_fn):
+            target_did = did
+            columns = meta.get("columns") or []
+            dataset_summary = meta.get("dataset_summary") or meta.get("summary") or ""
+            if not api_key:
+                api_key = meta.get("api_key") or ""
+            break
+
+    if not columns:
+        analysis = snap.get("analysis") or {}
+        columns = analysis.get("columns") or []
+        dataset_summary = analysis.get("dataset_summary") or analysis.get("summary") or ""
+
+    if not columns:
+        raise HTTPException(
+            status_code=400,
+            detail="No column metadata available. Upload and analyze the dataset first.",
+        )
+
+    if not api_key:
+        raise HTTPException(status_code=400, detail="API key is required. Pass api_key in the request body.")
+
+    local_formulator = GeminiDataFormulator(api_key=api_key, model=model_name, gemma_model=gemma_model)
+    result = local_formulator.generate_metrics_from_schema(
+        dataset_name=str(dataset_name),
+        dataset_summary=str(dataset_summary),
+        columns=columns,
+    )
+    metrics = result.get("metrics") or []
+
+    _save_metrics_to_schema(schema_id, metrics)
+
+    if target_did and target_did in DATASET_METADATA:
+        DATASET_METADATA[target_did]["metrics"] = metrics
+
+    return {
+        "schema_id": schema_id,
+        "metrics": metrics,
+        "token_usage": result.get("token_usage", {}),
+    }
+
+
 @app.post("/schemas/{schema_id}/connect")
 async def connect_schema_to_session(schema_id: str):
     """
@@ -1041,6 +1187,12 @@ async def connect_schema_to_session(schema_id: str):
             if snap_storage_tier == "duckdb" and "storage_tier" not in merged_analysis:
                 merged_analysis["storage_tier"] = "duckdb"
             DATASET_METADATA[did] = merged_analysis
+
+        # ── Restore saved metrics from library_snapshot into live DATASET_METADATA ──
+        saved_metrics = library_snapshot.get("metrics")
+        if saved_metrics and isinstance(saved_metrics, list):
+            DATASET_METADATA.setdefault(did, {})["metrics"] = saved_metrics
+            print(f"   → restored {len(saved_metrics)} metrics from library_snapshot")
 
         df = DATASETS.get(did)
         is_tier2 = did in DUCKDB_STORES or snap_storage_tier == "duckdb"
@@ -2715,6 +2867,21 @@ async def get_dataset_meta(dataset_id: str):
             pass
 
     raise HTTPException(status_code=404, detail="Dataset not found")
+
+
+@app.get("/dataset-metadata/{dataset_id}")
+async def get_dataset_metadata_with_metrics(dataset_id: str):
+    """
+    Return DATASET_METADATA for a dataset, including any loaded metrics.
+    Used by the frontend adherence check in actionExecutor.js.
+    """
+    meta = DATASET_METADATA.get(dataset_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Dataset metadata not found in session")
+    return {
+        "dataset_id": dataset_id,
+        "metrics": meta.get("metrics") or [],
+    }
 
 
 # -----------------------

@@ -2,8 +2,8 @@ services:
   - type: web
     name: dfuse-backend
     env: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    buildCommand: python -m pip install -r requirements.txt
+    startCommand: python -m uvicorn app:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     # Tier 2 DuckDB Parquet storage.
     # Attach a Render Persistent Disk at /data/dfuse_parquet and set the env var below.

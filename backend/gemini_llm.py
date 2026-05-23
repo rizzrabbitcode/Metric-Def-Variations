@@ -219,6 +219,7 @@ GEMMA_SAFE_OPERATIONS = {
     "Pareto Insight",         # Post-execution Pareto narrative — pure text, tiny prompt
     "Semantic Model Generation",  # Auto-generate semantic YAML from column metadata
     "Semantic Metric Suggestion",  # On-demand label/description/formula improvement
+    "Metric Extraction",      # Semantic layer v2: extract business metrics from column metadata
 }
 
 
@@ -2501,7 +2502,21 @@ print(result)"""
                             
                 if not enhanced_context.strip():
                     print("⚠️ Metadata available but empty - falling back to basic analysis")
-            
+
+            # ── Semantic Layer v2: inject BUSINESS METRICS block ──────────────
+            metrics_list = (dataset_metadata or {}).get("metrics") or []
+            if metrics_list and isinstance(metrics_list, list):
+                enhanced_context += "\nBUSINESS METRICS (pre-defined — use these exact formulas):\n"
+                for m in metrics_list:
+                    fmt = m.get("format", "number")
+                    expr = m.get("expression", "")
+                    name = m.get("name", "")
+                    enhanced_context += f"- {name} [{fmt}]: {expr}\n"
+                enhanced_context += (
+                    "SUM(col)→df['col'].sum(), AVG(col)→df['col'].mean(), "
+                    "COUNT(*)→len(df), COUNT(col)→df['col'].count()\n"
+                )
+
             # Determine context type for logging
             if merge_info:
                 context_type = f'pre-joined dataset ({merge_info})'
@@ -3480,6 +3495,23 @@ IMPORTANT:
                 
                 print(f"✨ Using enhanced context: {len(enhanced_context)} chars")
 
+            # ── Semantic Layer v2: inject BUSINESS METRICS block ──────────────
+            metrics_list = (dataset_metadata or {}).get("metrics") or []
+            if metrics_list and isinstance(metrics_list, list):
+                enhanced_context += "\n📐 BUSINESS METRICS (pre-defined — always use these exact names and formulas, do not re-derive):\n"
+                for m in metrics_list:
+                    fmt = m.get("format", "number")
+                    expr = m.get("expression", "")
+                    name = m.get("name", "")
+                    desc = m.get("description", "")
+                    desc_part = f" — {desc}" if desc else ""
+                    enhanced_context += f"- {name} [{fmt}]: {expr}{desc_part}\n"
+                enhanced_context += (
+                    "When computing any of these metrics in pandas code, use the formula above. "
+                    "e.g. SUM(col) → df['col'].sum(), AVG(col) → df['col'].mean(), "
+                    "COUNT(*) → len(df), COUNT(col) → df['col'].count().\n"
+                )
+
             # Append cross-dataset schema if confirmed relationships are present
             if confirmed_relationships and all_datasets:
                 enhanced_context += "\n🔗 CROSS-DATASET SCHEMA (user-confirmed relationships):\n"
@@ -4220,3 +4252,104 @@ Rules:
                 "narrative": "Analyzing your loaded dataset.",
                 "token_usage": {},
             }
+
+    def generate_metrics_from_schema(
+        self,
+        dataset_name: str,
+        dataset_summary: str,
+        columns: list,
+    ) -> dict:
+        """
+        Semantic Layer v2 — Metric Extraction (Gemma-routed).
+
+        Given column metadata from DATASET_METADATA, asks Gemma to produce
+        3-6 business metric definitions using standard SQL aggregate expressions
+        (SUM, AVG, MIN, MAX, COUNT). Returns a list of metric dicts and token usage.
+
+        Args:
+            dataset_name:    Human-readable name of the dataset
+            dataset_summary: AI-generated dataset purpose paragraph
+            columns:         List of {name, type/col_type, description} dicts
+
+        Returns:
+            {
+              "metrics": [
+                {
+                  "name": "Engagement Rate",
+                  "expression": "(SUM(likes) + SUM(comments)) / SUM(reach)",
+                  "description": "Total interactions per reach impression",
+                  "format": "percentage"   # number | currency | percentage | decimal
+                },
+                ...
+              ],
+              "token_usage": {...}
+            }
+        """
+        import uuid, json as _json
+
+        col_lines = []
+        for col in columns:
+            name = col.get("name", "")
+            if not name:
+                continue
+            ctype = col.get("col_type") or col.get("type", "unknown")
+            desc = col.get("description", "")
+            col_lines.append(f"  - {name} ({ctype}){f': {desc}' if desc else ''}")
+        cols_block = "\n".join(col_lines) if col_lines else "  (no column info)"
+
+        summary_block = f"\nDataset purpose: {dataset_summary}" if dataset_summary else ""
+
+        prompt = f"""You are a business intelligence analyst. Given column metadata for a dataset, produce 3-6 meaningful business metric definitions.
+{summary_block}
+
+Dataset: {dataset_name}
+Columns:
+{cols_block}
+
+Rules:
+1. Output ONLY a raw JSON array — no markdown fences, no explanation, no extra text.
+2. Use standard SQL aggregate expressions: SUM(col), AVG(col), MIN(col), MAX(col), COUNT(col), COUNT(*).
+3. Combine aggregates with arithmetic: (SUM(a) + SUM(b)) / SUM(c)
+4. Only use column names that appear in the list above.
+5. "format" must be one of: number, currency, percentage, decimal.
+6. Focus on metrics a business user would actually track (KPIs, rates, totals).
+7. Do not define trivial metrics like SUM(id).
+
+Example output:
+[
+  {{"name": "Engagement Rate", "expression": "(SUM(likes) + SUM(comments)) / SUM(reach)", "description": "Total interactions per reach impression", "format": "percentage"}},
+  {{"name": "Total Reach", "expression": "SUM(reach)", "description": "Sum of all post impressions", "format": "number"}}
+]
+
+Output the JSON array now:"""
+
+        try:
+            raw, token_usage = self.run_gemini_with_usage(prompt, operation="Metric Extraction")
+            raw = raw.strip()
+            if raw.startswith("```"):
+                import re as _re
+                raw = _re.sub(r'^```(?:json)?\s*', '', raw, flags=_re.MULTILINE)
+                raw = _re.sub(r'```\s*$', '', raw, flags=_re.MULTILINE)
+                raw = raw.strip()
+            parsed = _json.loads(raw)
+            if not isinstance(parsed, list):
+                parsed = []
+            metrics = []
+            for m in parsed:
+                if not isinstance(m, dict):
+                    continue
+                if not m.get("name") or not m.get("expression"):
+                    continue
+                metrics.append({
+                    "id": str(uuid.uuid4()),
+                    "name": m["name"],
+                    "expression": m["expression"],
+                    "description": m.get("description", ""),
+                    "format": m.get("format", "number"),
+                    "source": "ai",
+                })
+            print(f"✅ Metric extraction: {len(metrics)} metrics generated for '{dataset_name}'")
+            return {"metrics": metrics, "token_usage": token_usage}
+        except Exception as exc:
+            print(f"⚠️ generate_metrics_from_schema failed: {exc}")
+            return {"metrics": [], "token_usage": {}}

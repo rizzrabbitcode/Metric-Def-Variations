@@ -232,6 +232,19 @@ export default function DatasetLibraryNewPage() {
         const detail = await res.text();
         throw new Error(detail || res.statusText);
       }
+      // ── Semantic Layer v2: trigger background metric auto-generation ──────────
+      // Fire-and-forget: we don't await this so the user isn't blocked.
+      try {
+        const savedSchema = await res.clone().json().catch(() => null);
+        const newSchemaId = savedSchema?.id;
+        if (newSchemaId) {
+          fetch(`${API}/schemas/${newSchemaId}/metrics/auto-generate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_key: apiKey || '' }),
+          }).catch(() => {}); // silent background call
+        }
+      } catch (_) {}
       showToast('Dataset saved to Data Library', 'success');
       navigate('/library');
     } catch (err) {

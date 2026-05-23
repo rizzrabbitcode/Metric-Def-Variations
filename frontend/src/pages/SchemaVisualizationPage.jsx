@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, AlertCircle, Send, ChevronUp, ChevronDown, Loader2 } from 'lucide-react';
 import SchemaGraph from '../components/schema/SchemaGraph';
 import SchemaNodeDetail from '../components/schema/SchemaNodeDetail';
+import MetricsPanel from '../components/dataset/MetricsPanel';
 import { useConfig } from '../contexts/ConfigContext';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
@@ -105,6 +106,9 @@ export default function SchemaVisualizationPage() {
   const [schema, setSchema]                 = useState(null);
   const [loadingSchema, setLoadingSchema]   = useState(true);
   const [schemaError, setSchemaError]       = useState(null);
+
+  // ── Tab state ──
+  const [activeTab, setActiveTab]           = useState('schema');
 
   // ── Per-node metadata ──
   // { [datasetId]: { dataset_summary, columns[] } }
@@ -482,6 +486,60 @@ export default function SchemaVisualizationPage() {
 
       {/* ── Body: graph + detail panel ── */}
       <>
+      {/* ── Tab bar (only for single-file schemas) ── */}
+      {Number(schema?.file_count) === 1 && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 0,
+            borderBottom: '1px solid #e5e7eb',
+            background: '#fff',
+            flexShrink: 0,
+            paddingLeft: '20px',
+          }}
+        >
+          {[
+            { id: 'schema', label: 'Schema Graph' },
+            { id: 'metrics', label: '📐 Metrics' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              style={{
+                fontSize: '13px',
+                fontWeight: activeTab === tab.id ? 700 : 500,
+                color: activeTab === tab.id ? '#6366f1' : '#6b7280',
+                background: 'none',
+                border: 'none',
+                borderBottom: `2px solid ${activeTab === tab.id ? '#6366f1' : 'transparent'}`,
+                padding: '10px 16px 8px',
+                cursor: 'pointer',
+                transition: 'all 0.15s',
+              }}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* ── Metrics tab content ── */}
+      {activeTab === 'metrics' && Number(schema?.file_count) === 1 && (
+        <div style={{ flex: 1, overflow: 'auto', padding: '24px', background: '#f8fafc' }}>
+          <MetricsPanel
+            schemaId={schemaId}
+            datasetId={schema?.merged_dataset_id || null}
+            columns={
+              Object.values(analysisMap)[0]?.columns ||
+              schema?.library_snapshot?.analysis?.columns ||
+              []
+            }
+          />
+        </div>
+      )}
+
+      {/* ── Schema tab content ── */}
+      {(activeTab === 'schema' || Number(schema?.file_count) !== 1) && (
       <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
         {/* Left: React Flow graph */}
         <div
@@ -538,6 +596,7 @@ export default function SchemaVisualizationPage() {
           />
         </div>
       </div>
+      )}
 
       {/* ── Query Engine panel ── */}
       <QueryPanel
