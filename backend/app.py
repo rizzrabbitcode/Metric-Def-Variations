@@ -6478,7 +6478,8 @@ GENERIC INSIGHTS:
 
 Use simple, clear language. Focus on describing what the data shows. Include specific numbers when relevant.
 Keep insights CONCISE - provide 2-3 bullet points per section.
-Provide ONLY the two labeled sections with bullet points, no other text."""
+Provide ONLY the two labeled sections with bullet points, no other text.
+Do NOT include any self-check, verification list, or preamble. Start each section directly with the first bullet point."""
     else:
         # Standard insights mode: generate single set of insights
         prompt = f"""You are a data analyst. Generate key insights for this chart using bullet points that clearly describe what the data shows.
@@ -6501,10 +6502,24 @@ Generate 2-3 key insights in this EXACT format:
 
 Use simple, clear language. Focus on describing what the data shows. Include specific numbers when relevant.
 Keep insights CONCISE - provide only 2-3 bullet points.
-Provide ONLY the bullet points, no headers or additional text."""
+Provide ONLY the bullet points, no headers or additional text.
+Do NOT include any self-check, verification list, or preamble. Start your response directly with the first bullet point."""
 
     response, token_usage = formulator.run_gemini_with_usage(prompt, operation="Chart Insights")
-    
+
+    def _extract_from_first_bullet(text: str) -> str:
+        """Discard any preamble before the first real bullet line.
+        Requires a space after * or - to avoid matching *italic preamble* lines.
+        • never needs a space (it is always a bullet character).
+        """
+        lines = text.split('\n')
+        for i, line in enumerate(lines):
+            s = line.strip()
+            if s.startswith('• ') or s.startswith('•') \
+                    or s.startswith('* ') or s.startswith('- '):
+                return '\n'.join(lines[i:]).strip()
+        return text.strip()
+
     # Parse response based on mode
     context_insights = ""
     generic_insights = ""
@@ -6519,17 +6534,17 @@ Provide ONLY the bullet points, no headers or additional text."""
             context_part = parts[0].replace("CONTEXT-AWARE INSIGHTS:", "").strip()
             generic_part = parts[1].strip()
             
-            context_insights = context_part
-            generic_insights = generic_part
+            context_insights = _extract_from_first_bullet(context_part)
+            generic_insights = _extract_from_first_bullet(generic_part)
         else:
             # Fallback: if sections not properly separated, split by line count
             lines = [line.strip() for line in response_text.split('\n') if line.strip().startswith('•')]
             mid = len(lines) // 2
-            context_insights = '\n'.join(lines[:mid]) if mid > 0 else response_text
+            context_insights = '\n'.join(lines[:mid]) if mid > 0 else _extract_from_first_bullet(response_text)
             generic_insights = '\n'.join(lines[mid:]) if mid > 0 else ""
     else:
         # Standard mode: all insights are generic
-        generic_insights = response.strip()
+        generic_insights = _extract_from_first_bullet(response)
     
     # Build response
     insights_result = {
