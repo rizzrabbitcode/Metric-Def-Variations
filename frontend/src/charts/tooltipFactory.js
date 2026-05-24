@@ -31,7 +31,7 @@ export function createBarChartTooltip(statistics, measures, data, fullLabels) {
       tooltip += `<div style="display: flex; justify-content: space-between; margin: 6px 0;">
         <span style="color: #6b7280;">Value:</span>
         <span style="font-weight: 600; margin-left: 20px; color: #111827; font-size: 15px;">
-          ${typeof value === 'number' ? value.toLocaleString() : value}
+          ${typeof value === 'number' ? formatNumber(value) : value}
         </span>
       </div>`;
       
@@ -101,7 +101,7 @@ export function createLineChartTooltip(statistics, measures, data, fullLabels) {
             ${param.marker} ${seriesName}:
           </span>
           <span style="font-weight: 600; margin-left: 16px; color: #111827;">
-            ${typeof value === 'number' ? value.toLocaleString() : value}
+            ${typeof value === 'number' ? formatNumber(value) : value}
           </span>
         </div>`;
         
@@ -164,7 +164,7 @@ export function createPieChartTooltip(statistics, measure, data) {
       tooltip += `<div style="display: flex; justify-content: space-between; margin: 6px 0;">
         <span style="color: #6b7280;">Value:</span>
         <span style="font-weight: 600; color: #111827; font-size: 15px;">
-          ${value.toLocaleString()}
+          ${formatNumber(value)}
         </span>
       </div>`;
       
@@ -216,14 +216,14 @@ export function createScatterTooltip(statistics, xKey, yKey) {
       tooltip += `<div style="display: flex; justify-content: space-between; margin: 6px 0;">
         <span style="color: #6b7280;">${xKey}:</span>
         <span style="font-weight: 600; color: #111827;">
-          ${typeof xValue === 'number' ? xValue.toLocaleString() : xValue}
+          ${typeof xValue === 'number' ? formatNumber(xValue) : xValue}
         </span>
       </div>`;
       
       tooltip += `<div style="display: flex; justify-content: space-between; margin: 6px 0;">
         <span style="color: #6b7280;">${yKey}:</span>
         <span style="font-weight: 600; color: #111827;">
-          ${typeof yValue === 'number' ? yValue.toLocaleString() : yValue}
+          ${typeof yValue === 'number' ? formatNumber(yValue) : yValue}
         </span>
       </div>`;
       
@@ -289,7 +289,7 @@ export function createMultiSeriesBarTooltip(statistics, measures, data, fullLabe
             ${param.marker} ${seriesName}:
           </span>
           <span style="font-weight: 600; margin-left: 16px; color: #111827;">
-            ${value.toLocaleString()}
+            ${formatNumber(value)}
           </span>
         </div>`;
         
@@ -349,7 +349,7 @@ export function createGroupedBarTooltip(statistics, measures, categories, fullLa
             ${param.marker} ${seriesName}:
           </span>
           <span style="font-weight: 600; margin-left: 16px; color: #111827;">
-            ${value.toLocaleString()}
+            ${formatNumber(value)}
           </span>
         </div>`;
       });

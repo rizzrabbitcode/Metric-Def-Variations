@@ -4141,8 +4141,8 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
       x: cardX,
       y: cardY,
       props: {
-        w: 350,
-        h: 340,
+        w: 320,
+        h: 270,
         chartId: chartId,
         chartTitle: chartNode.data.title || 'Untitled Chart',
         dimensions: dimensions || [],
@@ -4153,7 +4153,7 @@ function AppWrapper({ user, onLogout, canvasId, canvasMeta }) {
         prompt: '',
         isLoading: false,
         error: '',
-        datasetId: datasetId,
+        datasetId: chartNode.data.datasetId || datasetId || '',
         apiKey: apiKey,
         model: selectedModel || 'gemini-2.5-flash'
       }

@@ -131,7 +131,7 @@ export function createRichTooltip(chartType, statistics, payload) {
             ${param.marker} ${seriesName}:
           </span>
           <span style="font-weight: 600; margin-left: 20px; color: #111827;">
-            ${typeof value === 'number' ? value.toLocaleString() : value}
+            ${typeof value === 'number' ? formatNumber(value) : value}
           </span>
         </div>
         ${percentageStr}
@@ -245,7 +245,7 @@ export function formatNumber(value, decimals = 1) {
     return (value / 1000).toFixed(decimals) + 'K';
   }
   
-  return value.toLocaleString();
+  return Number(value).toFixed(decimals);
 }
 
 /**

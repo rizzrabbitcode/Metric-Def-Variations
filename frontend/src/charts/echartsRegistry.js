@@ -5,7 +5,7 @@
  */
 
 import { BarChart, PieChart, Circle, TrendingUp, BarChart2, Activity, Filter, LayoutGrid } from 'lucide-react';
-import { MARK_LINE_CONFIG, createValueBasedVisualMap, createQuartileMarkArea, createSliderDataZoom, createEmphasisConfig } from './visualEnhancements';
+import { MARK_LINE_CONFIG, createValueBasedVisualMap, createQuartileMarkArea, createSliderDataZoom, createEmphasisConfig, formatNumber } from './visualEnhancements';
 import { createBarChartTooltip, createLineChartTooltip, createPieChartTooltip, createScatterTooltip, createMultiSeriesBarTooltip, createGroupedBarTooltip } from './tooltipFactory';
 import { createSmartLabels, createPieLabels } from './labelHelper';
 
@@ -50,9 +50,12 @@ export const ECHARTS_TYPES = {
       const yKey = payload.measures[0];
       const statistics = payload.statistics || {};
       
-      const categories = data.map(r => truncateText(r[xKey]));
-      const values = data.map(r => r[yKey] || 0);
-      const fullLabels = data.map(r => String(r[xKey])); // For tooltips
+      // Sort data descending by measure value
+      const sortedData = [...data].sort((a, b) => (b[yKey] || 0) - (a[yKey] || 0));
+
+      const categories = sortedData.map(r => truncateText(r[xKey]));
+      const values = sortedData.map(r => r[yKey] || 0);
+      const fullLabels = sortedData.map(r => String(r[xKey])); // For tooltips
       
       // Prepare mark lines with statistics
       const markLineData = [];
@@ -71,7 +74,7 @@ export const ECHARTS_TYPES = {
       }
       
       // Slider zoom for large datasets
-      const dataZoomConfig = data.length > 20 ? createSliderDataZoom(data.length) : [
+      const dataZoomConfig = sortedData.length > 20 ? createSliderDataZoom(sortedData.length) : [
         {
           type: 'inside',
           xAxisIndex: 0,
@@ -83,30 +86,18 @@ export const ECHARTS_TYPES = {
         }
       ];
       
-      // Value-based visual map for color scaling
-      const visualMap = statistics[yKey] ? {
-        show: false, // Hide the visual map component
-        dimension: 0,
-        seriesIndex: 0,
-        min: statistics[yKey].min,
-        max: statistics[yKey].max,
-        inRange: {
-          color: ['#e3f2fd', '#90caf9', '#42a5f5', '#1e88e5', '#1565c0', '#0d47a1']
-        }
-      } : null;
-      
       // Smart labels
-      const smartLabels = createSmartLabels(data, yKey, 0.75);
+      const smartLabels = createSmartLabels(sortedData, yKey, 0.75);
       
       return {
-        tooltip: createBarChartTooltip(statistics, [yKey], data, fullLabels),
-        visualMap: visualMap,
+        tooltip: createBarChartTooltip(statistics, [yKey], sortedData, fullLabels),
+        visualMap: null,
         dataZoom: dataZoomConfig,
         grid: {
           left: '80px',
           right: '30px',
           top: '20px',
-          bottom: data.length > 20 ? '100px' : '80px', // Extra space for slider
+          bottom: sortedData.length > 20 ? '100px' : '80px',
           containLabel: false
         },
         xAxis: {
@@ -136,7 +127,7 @@ export const ECHARTS_TYPES = {
         series: [{
           type: 'bar',
           data: values,
-          itemStyle: visualMap ? undefined : { color: DEFAULT_ECHARTS_COLORS.categorical[0] },
+          itemStyle: { color: '#2563EB', borderRadius: [4, 4, 0, 0] },
           label: smartLabels,
           markLine: markLineData.length > 0 ? { data: markLineData, silent: true } : undefined,
           emphasis: createEmphasisConfig(),
@@ -166,15 +157,12 @@ export const ECHARTS_TYPES = {
       return {
         tooltip: createPieChartTooltip(statistics, valueKey, pieData),
         legend: {
-          type: pieData.length > 10 ? 'scroll' : 'plain',
+          type: 'scroll',
           orient: 'vertical',
           right: 10,
-          top: 'center',
+          top: 'middle',
+          height: '80%',
           textStyle: { fontSize: 11, color: '#6B7280' },
-          backgroundColor: 'rgba(255,255,255,0.9)',
-          borderColor: '#E5E7EB',
-          borderWidth: 1,
-          padding: 10
         },
         series: [{
           type: 'pie',
@@ -281,20 +269,20 @@ export const ECHARTS_TYPES = {
       return {
         tooltip: createLineChartTooltip(statistics, measureKeys, data, fullLabels),
         legend: measureKeys.length > 1 ? {
+          type: 'scroll',
+          orient: 'vertical',
+          right: 10,
+          top: 'middle',
+          height: '80%',
           data: measureKeys,
-          top: 5,
-          textStyle: { fontSize: 11, color: '#6B7280' },
-          selector: measureKeys.length > 2 ? [
-            { type: 'all', title: 'All' },
-            { type: 'inverse', title: 'Inverse' }
-          ] : undefined
+          textStyle: { fontSize: 11, color: '#6B7280' }
         } : undefined,
         dataZoom: dataZoomConfig,
         grid: {
           left: '80px',
-          right: '30px',
-          top: measureKeys.length > 1 ? '50px' : '20px',
-          bottom: data.length > 20 ? '100px' : '80px',
+          right: measureKeys.length > 1 ? '160px' : '30px',
+          top: '20px',
+          bottom: data.length > 20 ? '80px' : '60px',
           containLabel: false
         },
         xAxis: {
@@ -486,17 +474,20 @@ export const ECHARTS_TYPES = {
       return {
         tooltip: createGroupedBarTooltip(statistics, measureKeys, categories, categories),
         legend: {
-          type: measureKeys.length > 10 ? 'scroll' : 'plain',
+          type: 'scroll',
+          orient: 'vertical',
+          right: 10,
+          top: 'middle',
+          height: '80%',
           data: measureKeys.map(m => truncateText(m)),
-          bottom: 10,
           textStyle: { fontSize: 11, color: '#6B7280' }
         },
         dataZoom: dataZoomConfig,
         grid: {
           left: '80px',
-          right: '30px',
+          right: '160px',
           top: '20px',
-          bottom: data.length > 20 ? '120px' : '100px',
+          bottom: data.length > 20 ? '80px' : '60px',
           containLabel: false
         },
         xAxis: {
@@ -559,9 +550,12 @@ export const ECHARTS_TYPES = {
           }
         },
         legend: {
-          type: 'plain',
+          type: 'scroll',
+          orient: 'vertical',
+          right: 10,
+          top: 'middle',
+          height: '80%',
           data: [m1, m2],
-          bottom: 5,
           textStyle: { fontSize: 11, color: '#6B7280' }
         },
         dataZoom: [
@@ -577,9 +571,9 @@ export const ECHARTS_TYPES = {
         ],
         grid: {
           left: '90px',
-          right: '90px',
-          top: '60px',
-          bottom: '120px',
+          right: '160px',
+          top: '20px',
+          bottom: '60px',
           containLabel: false
         },
         xAxis: {
@@ -689,16 +683,19 @@ export const ECHARTS_TYPES = {
           }
         },
         legend: {
+          type: 'scroll',
+          orient: 'vertical',
+          right: 10,
+          top: 'middle',
+          height: '80%',
           data: uniqueDim2Values.map(v => truncateText(v)),
-          bottom: 10,
           textStyle: { fontSize: 11, color: '#6B7280' },
-          type: uniqueDim2Values.length > 10 ? 'scroll' : 'plain'
         },
         grid: {
           left: '80px',
-          right: '30px',
+          right: '160px',
           top: '20px',
-          bottom: '100px',
+          bottom: '60px',
           containLabel: false
         },
         xAxis: {
@@ -889,20 +886,20 @@ export const ECHARTS_TYPES = {
       return {
         tooltip: createMultiSeriesBarTooltip(statistics, measureKeys, data, fullLabels),
         legend: {
+          type: 'scroll',
+          orient: 'vertical',
+          right: 10,
+          top: 'middle',
+          height: '80%',
           data: measureKeys,
-          top: 5,
-          textStyle: { fontSize: 11, color: '#4B5563' },
-          selector: measureKeys.length > 2 ? [
-            { type: 'all', title: 'All' },
-            { type: 'inverse', title: 'Inverse' }
-          ] : undefined
+          textStyle: { fontSize: 11, color: '#4B5563' }
         },
         dataZoom: dataZoomConfig,
         grid: {
           left: '80px',
-          right: '30px',
-          top: '50px',
-          bottom: data.length > 20 ? '100px' : '80px',
+          right: '160px',
+          top: '20px',
+          bottom: data.length > 20 ? '80px' : '60px',
           containLabel: false
         },
         xAxis: {
@@ -924,7 +921,7 @@ export const ECHARTS_TYPES = {
           axisLabel: { 
             fontSize: 11, 
             color: '#4B5563',
-            formatter: (value) => value.toLocaleString()
+            formatter: (value) => formatNumber(value)
           },
           axisLine: { lineStyle: { color: '#E5E7EB' } },
           splitLine: { lineStyle: { color: '#E5E7EB' } },
@@ -1052,7 +1049,7 @@ export const ECHARTS_TYPES = {
             return `
               <div style="padding: 8px;">
                 <div style="font-weight: 600; margin-bottom: 6px;">${params.name}</div>
-                <div>Value: <strong>${params.value.toLocaleString()}</strong></div>
+                <div>Value: <strong>${formatNumber(params.value)}</strong></div>
                 <div>% of Total: <strong>${percentage}%</strong></div>
                 ${params.dataIndex > 0 ? `<div>Conversion: <strong>${conversionFromPrev}%</strong></div>` : ''}
               </div>
@@ -1145,7 +1142,7 @@ export const ECHARTS_TYPES = {
             return `
               <div style="padding: 8px;">
                 <div style="font-weight: 600; margin-bottom: 4px;">${params.name}</div>
-                <div>Value: <strong>${params.value.toLocaleString()}</strong></div>
+                <div>Value: <strong>${formatNumber(params.value)}</strong></div>
                 ${percentage ? `<div>% of Total: <strong>${percentage}%</strong></div>` : ''}
               </div>
             `;
@@ -1243,10 +1240,10 @@ export const ECHARTS_TYPES = {
                   ${isUp ? '▲' : '▼'} ${isUp ? 'Up' : 'Down'}
                 </div>
                 <div style="margin-top: 6px;">
-                  <div>Open: <strong>${values[0].toLocaleString()}</strong></div>
-                  <div>Close: <strong>${values[1].toLocaleString()}</strong></div>
-                  <div>Low: <strong>${values[2].toLocaleString()}</strong></div>
-                  <div>High: <strong>${values[3].toLocaleString()}</strong></div>
+                  <div>Open: <strong>${formatNumber(values[0])}</strong></div>
+                  <div>Close: <strong>${formatNumber(values[1])}</strong></div>
+                  <div>Low: <strong>${formatNumber(values[2])}</strong></div>
+                  <div>High: <strong>${formatNumber(values[3])}</strong></div>
                   <div style="margin-top: 4px;">Change: <strong style="color: ${isUp ? '#22c55e' : '#ef4444'};">${(values[1] - values[0]).toFixed(2)}</strong></div>
                 </div>
               </div>

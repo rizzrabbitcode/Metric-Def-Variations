@@ -19,32 +19,13 @@ export function createSmartLabels(data, measure, threshold = 0.8) {
     return { show: false };
   }
   
-  // Extract values
-  const values = data.map(d => {
-    if (typeof d === 'number') return d;
-    if (d && typeof d[measure] === 'number') return d[measure];
-    return 0;
-  }).filter(v => v !== null && v !== undefined);
-  
-  if (values.length === 0) {
-    return { show: false };
-  }
-  
-  // Calculate threshold value (e.g., top 20% if threshold = 0.8)
-  const sortedValues = [...values].sort((a, b) => b - a);
-  const thresholdIndex = Math.floor(values.length * (1 - threshold));
-  const thresholdValue = sortedValues[Math.max(0, thresholdIndex)];
-  
   return {
     show: true,
     position: 'top',
+    hideOverlap: true,
     formatter: (params) => {
       const value = params.value;
-      
-      // Show label only if value exceeds threshold
-      if (value < thresholdValue) return '';
-      
-      // Format the number
+      if (value === null || value === undefined || value === 0) return '';
       return formatNumber(value);
     },
     fontSize: 11,

@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { BaseBoxShapeUtil, HTMLContainer, Rectangle2d, T, useValue } from '@tldraw/tldraw';
+import { Wand2, ArrowUp, ArrowRightToLine, X, Loader2 } from 'lucide-react';
 
 // Backend API endpoint
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
@@ -38,8 +39,8 @@ export class TransformCardShape extends BaseBoxShapeUtil {
 
   getDefaultProps() {
     return {
-      w: 350,
-      h: 340,
+      w: 320,
+      h: 270,
       chartId: '',
       chartTitle: '',
       dimensions: [],
@@ -231,214 +232,235 @@ export class TransformCardShape extends BaseBoxShapeUtil {
           }}
         >
           <div
-            onPointerDown={(e) => e.stopPropagation()}
             style={{
               width: '100%',
               height: '100%',
-              backgroundColor: 'white',
-              border: '2px solid #3b82f6',
-              borderRadius: '12px',
-              padding: '16px',
+              borderRadius: '10px',
+              boxShadow: '0 8px 32px rgba(0,0,0,0.25), 0 0 0 1px rgba(255,255,255,0.08)',
+              overflow: 'hidden',
               display: 'flex',
               flexDirection: 'column',
-              gap: '12px',
-              boxShadow: '0 4px 12px rgba(0, 0, 0, 0.15)',
               fontFamily: 'system-ui, -apple-system, sans-serif',
-              overflow: 'auto',
               pointerEvents: 'all'
             }}
           >
-            {/* Header */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ fontSize: '20px' }}>🪄</span>
-              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '600', color: '#1f2937' }}>
-                Transform Chart Data
-              </h3>
-            </div>
-
-            {/* Input Field */}
-            <textarea
-              ref={inputRef}
-              value={localPrompt}
-              onChange={(e) => setLocalPrompt(e.target.value)}
-              onKeyDown={handleKeyDown}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-              placeholder="Describe transformation (e.g., keep top 10, filter where value > 1000...)"
-              disabled={isLoading}
+            {/* ── Dark draggable header bar ── */}
+            <div
               style={{
-                width: '100%',
-                minHeight: '80px',
-                padding: '10px',
-                border: '1px solid #d1d5db',
-                borderRadius: '6px',
-                fontSize: '14px',
-                fontFamily: 'inherit',
-                resize: 'vertical',
-                outline: 'none',
-                backgroundColor: isLoading ? '#f9fafb' : 'white',
-                pointerEvents: 'all'
-              }}
-            />
-
-            {/* Examples */}
-            {examples.length > 0 && !isLoading && !error && (
-              <div style={{ fontSize: '12px' }}>
-                <div style={{ fontWeight: '600', color: '#6b7280', marginBottom: '6px' }}>
-                  Examples:
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  {examples.map((example, idx) => (
-                    <div
-                      key={idx}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleExampleClick(example);
-                      }}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      style={{
-                        padding: '6px 8px',
-                        backgroundColor: '#f3f4f6',
-                        borderRadius: '4px',
-                        cursor: 'pointer',
-                        color: '#4b5563',
-                        transition: 'background-color 0.2s',
-                        fontSize: '11px',
-                        pointerEvents: 'all'
-                      }}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.backgroundColor = '#e5e7eb';
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.backgroundColor = '#f3f4f6';
-                      }}
-                    >
-                      • {example}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Error Message */}
-            {error && (
-              <div style={{
-                padding: '10px',
-                backgroundColor: '#fee2e2',
-                border: '1px solid #fca5a5',
-                borderRadius: '6px',
-                color: '#991b1b',
-                fontSize: '12px'
-              }}>
-                {error}
-              </div>
-            )}
-
-            {/* Loading State */}
-            {isLoading && (
-              <div style={{
-                padding: '10px',
-                backgroundColor: '#dbeafe',
-                border: '1px solid #93c5fd',
-                borderRadius: '6px',
-                color: '#1e40af',
-                fontSize: '12px',
                 display: 'flex',
                 alignItems: 'center',
-                gap: '8px'
-              }}>
-                <div style={{
-                  width: '12px',
-                  height: '12px',
-                  border: '2px solid #3b82f6',
-                  borderTopColor: 'transparent',
-                  borderRadius: '50%',
-                  animation: 'spin 0.8s linear infinite'
-                }}></div>
-                Transforming chart...
+                justifyContent: 'space-between',
+                padding: '8px 10px',
+                backgroundColor: '#1a1a1a',
+                cursor: 'grab',
+                userSelect: 'none',
+                borderBottom: '1px solid #2a2a2a',
+                flexShrink: 0
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                <Wand2 size={14} style={{ color: '#a78bfa' }} />
+                <span style={{ fontSize: '12px', fontWeight: 600, color: '#ffffff', letterSpacing: '0.01em' }}>
+                  Transform Chart Data
+                </span>
               </div>
-            )}
-
-            {/* Buttons */}
-            <div style={{ display: 'flex', gap: '8px', marginTop: 'auto' }}>
               <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleTransform();
-                }}
-                onPointerDown={(e) => e.stopPropagation()}
-                disabled={isLoading || !localPrompt.trim()}
-                style={{
-                  flex: 1,
-                  padding: '10px 16px',
-                  backgroundColor: isLoading || !localPrompt.trim() ? '#d1d5db' : '#3b82f6',
-                  color: 'white',
-                  border: 'none',
-                  borderRadius: '6px',
-                  fontSize: '14px',
-                  fontWeight: '600',
-                  cursor: isLoading || !localPrompt.trim() ? 'not-allowed' : 'pointer',
-                  transition: 'background-color 0.2s',
-                  pointerEvents: 'all'
-                }}
-                onMouseEnter={(e) => {
-                  if (!isLoading && localPrompt.trim()) {
-                    e.currentTarget.style.backgroundColor = '#2563eb';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!isLoading && localPrompt.trim()) {
-                    e.currentTarget.style.backgroundColor = '#3b82f6';
-                  }
-                }}
-              >
-                {isLoading ? 'Transforming...' : 'Transform'}
-              </button>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleCancel();
-                }}
+                onClick={(e) => { e.stopPropagation(); handleCancel(); }}
                 onPointerDown={(e) => e.stopPropagation()}
                 disabled={isLoading}
                 style={{
-                  padding: '10px 16px',
-                  backgroundColor: 'transparent',
-                  color: '#6b7280',
-                  border: '1px solid #d1d5db',
-                  borderRadius: '6px',
-                  fontSize: '14px',
-                  fontWeight: '600',
+                  background: 'transparent',
+                  border: 'none',
                   cursor: isLoading ? 'not-allowed' : 'pointer',
-                  transition: 'all 0.2s',
+                  padding: '2px',
+                  borderRadius: '4px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: isLoading ? 0.4 : 0.7,
+                  color: '#ffffff',
                   pointerEvents: 'all'
                 }}
-                onMouseEnter={(e) => {
-                  if (!isLoading) {
-                    e.currentTarget.style.backgroundColor = '#f3f4f6';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!isLoading) {
-                    e.currentTarget.style.backgroundColor = 'transparent';
-                  }
-                }}
+                onMouseEnter={(e) => { if (!isLoading) e.currentTarget.style.opacity = '1'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.opacity = isLoading ? '0.4' : '0.7'; }}
               >
-                Cancel
+                <X size={14} />
               </button>
             </div>
 
-            {/* Hint */}
-            <div style={{ fontSize: '10px', color: '#9ca3af', textAlign: 'center' }}>
-              Press Cmd/Ctrl+Enter to transform
+            {/* ── Body ── */}
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              style={{
+                flex: 1,
+                backgroundColor: '#ffffff',
+                borderRadius: '0 0 10px 10px',
+                padding: '10px 12px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+                overflow: 'hidden'
+              }}
+            >
+              {/* Textarea with embedded send button */}
+              <div style={{ position: 'relative', flexShrink: 0 }}>
+                <textarea
+                  ref={inputRef}
+                  value={localPrompt}
+                  onChange={(e) => setLocalPrompt(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  placeholder="Describe transformation (e.g., keep top 10, filter where value > 1000...)"
+                  disabled={isLoading}
+                  rows={2}
+                  style={{
+                    width: '100%',
+                    padding: '8px 12px',
+                    paddingBottom: '32px',
+                    border: '1px solid #e5e7eb',
+                    borderRadius: '8px',
+                    fontSize: '13px',
+                    fontFamily: 'inherit',
+                    resize: 'none',
+                    outline: 'none',
+                    backgroundColor: isLoading ? '#f9fafb' : '#ffffff',
+                    color: '#1f2937',
+                    lineHeight: 1.5,
+                    boxSizing: 'border-box',
+                    pointerEvents: 'all'
+                  }}
+                  onFocus={(e) => (e.currentTarget.style.borderColor = '#6366f1')}
+                  onBlur={(e) => (e.currentTarget.style.borderColor = '#e5e7eb')}
+                />
+                {/* Circular send button */}
+                <button
+                  onClick={(e) => { e.stopPropagation(); handleTransform(); }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  disabled={isLoading || !localPrompt.trim()}
+                  title="Transform (Cmd+Enter)"
+                  style={{
+                    position: 'absolute',
+                    bottom: '8px',
+                    right: '8px',
+                    width: '26px',
+                    height: '26px',
+                    borderRadius: '50%',
+                    backgroundColor: isLoading || !localPrompt.trim() ? '#e5e7eb' : '#6366f1',
+                    border: 'none',
+                    cursor: isLoading || !localPrompt.trim() ? 'default' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    pointerEvents: 'all',
+                    transition: 'background-color 0.15s'
+                  }}
+                  onMouseEnter={(e) => {
+                    if (!isLoading && localPrompt.trim()) e.currentTarget.style.backgroundColor = '#4f46e5';
+                  }}
+                  onMouseLeave={(e) => {
+                    if (!isLoading && localPrompt.trim()) e.currentTarget.style.backgroundColor = '#6366f1';
+                  }}
+                >
+                  {isLoading
+                    ? <Loader2 size={13} style={{ color: '#9ca3af', animation: 'spin 1s linear infinite' }} />
+                    : <ArrowUp size={13} style={{ color: localPrompt.trim() ? '#ffffff' : '#9ca3af' }} />
+                  }
+                </button>
+              </div>
+
+              {/* Error */}
+              {error && (
+                <div style={{
+                  padding: '8px 10px',
+                  backgroundColor: '#fee2e2',
+                  border: '1px solid #fecaca',
+                  borderRadius: '6px',
+                  color: '#dc2626',
+                  fontSize: '12px',
+                  flexShrink: 0
+                }}>
+                  {error}
+                </div>
+              )}
+
+              {/* Loading state */}
+              {isLoading && (
+                <div style={{
+                  padding: '8px 10px',
+                  backgroundColor: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: '6px',
+                  color: '#1d4ed8',
+                  fontSize: '12px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  flexShrink: 0
+                }}>
+                  <div style={{
+                    width: '12px', height: '12px',
+                    border: '2px solid #3b82f6',
+                    borderTopColor: 'transparent',
+                    borderRadius: '50%',
+                    animation: 'spin 0.8s linear infinite',
+                    flexShrink: 0
+                  }} />
+                  Transforming chart...
+                </div>
+              )}
+
+              {/* Plain suggestion list */}
+              {examples.length > 0 && !isLoading && (
+                <div style={{ overflow: 'hidden', flex: 1 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column' }}>
+                    {examples.map((example, idx) => (
+                      <div
+                        key={idx}
+                        onClick={(e) => { e.stopPropagation(); handleExampleClick(example); }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '5px 2px',
+                          borderBottom: idx < examples.length - 1 ? '1px solid #f3f4f6' : 'none',
+                          cursor: 'pointer',
+                          fontSize: '12px',
+                          fontWeight: 500,
+                          color: '#374151',
+                          gap: '8px',
+                          pointerEvents: 'all'
+                        }}
+                        onMouseEnter={(e) => {
+                          e.currentTarget.style.color = '#6366f1';
+                          const icon = e.currentTarget.querySelector('.arrow-icon');
+                          if (icon) icon.style.color = '#6366f1';
+                        }}
+                        onMouseLeave={(e) => {
+                          e.currentTarget.style.color = '#374151';
+                          const icon = e.currentTarget.querySelector('.arrow-icon');
+                          if (icon) icon.style.color = '#d1d5db';
+                        }}
+                      >
+                        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {example}
+                        </span>
+                        <ArrowRightToLine
+                          size={13}
+                          className="arrow-icon"
+                          style={{ flexShrink: 0, color: '#d1d5db' }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* CSS for spinner animation */}
           <style>{`
-            @keyframes spin {
-              to { transform: rotate(360deg); }
-            }
+            @keyframes spin { to { transform: rotate(360deg); } }
           `}</style>
         </HTMLContainer>
       );
