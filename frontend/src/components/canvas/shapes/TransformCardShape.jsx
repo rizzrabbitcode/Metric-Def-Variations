@@ -261,7 +261,7 @@ export class TransformCardShape extends BaseBoxShapeUtil {
               <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
                 <Wand2 size={14} style={{ color: '#a78bfa' }} />
                 <span style={{ fontSize: '12px', fontWeight: 600, color: '#ffffff', letterSpacing: '0.01em' }}>
-                  Transform Chart Data
+                  Transform Chart
                 </span>
               </div>
               <button

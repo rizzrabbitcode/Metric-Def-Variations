@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, AlertCircle, Send, ChevronUp, ChevronDown, Loader2 } from 'lucide-react';
+import { ArrowLeft, AlertCircle } from 'lucide-react';
 import SchemaGraph from '../components/schema/SchemaGraph';
 import SchemaNodeDetail from '../components/schema/SchemaNodeDetail';
 import MetricsPanel from '../components/dataset/MetricsPanel';
@@ -124,13 +124,6 @@ export default function SchemaVisualizationPage() {
   // ── Selection ──
   const [selectedNodeId, setSelectedNodeId] = useState(null);
 
-  // ── Query Engine ──
-  const [queryPanelOpen, setQueryPanelOpen] = useState(true);
-  const [queryText, setQueryText]           = useState('');
-  const [queryLoading, setQueryLoading]     = useState(false);
-  const [queryResult, setQueryResult]       = useState(null);   // last result from /query-engine
-  const [queryError, setQueryError]         = useState(null);
-  const queryInputRef = useRef(null);
 
   // ── Step 1: Load the schema record ──
   useEffect(() => {
@@ -290,57 +283,21 @@ export default function SchemaVisualizationPage() {
     loadPreview(selectedNodeId);
   }, [selectedNodeId, previewMap, previewErrorMap, loadPreview]);
 
-  // ── Query Engine runner ──
-  const runQuery = useCallback(async () => {
-    const q = queryText.trim();
-    if (!q || !schema) return;
-
-    // Collect all source dataset IDs from schema relationships
-    const rels = Array.isArray(schema.relationships) ? schema.relationships : [];
-    const sourceIds = new Set();
-    rels.forEach(rel => {
-      if (rel.dataset_a_id) sourceIds.add(rel.dataset_a_id);
-      if (rel.dataset_b_id) sourceIds.add(rel.dataset_b_id);
-    });
-
-    setQueryLoading(true);
-    setQueryError(null);
-    setQueryResult(null);
-
-    try {
-      const res = await fetch(`${API}/query-engine`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_query: q,
-          dataset_ids: sourceIds.size > 0 ? Array.from(sourceIds) : null,
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      setQueryResult(data);
-    } catch (e) {
-      setQueryError(e.message);
-    } finally {
-      setQueryLoading(false);
-    }
-  }, [queryText, schema]);
 
   // ── Derived graph data ──
   const { nodes: graphNodes, edges: graphEdges } = schema ? buildGraph(schema) : { nodes: [], edges: [] };
 
-  // Enrich graph nodes with loaded meta (rows from metaMap)
+  // Enrich graph nodes with loaded meta and analysis columns
   const enrichedNodes = graphNodes.map(n => {
     const meta = metaMap[n.id];
-    if (!meta) return n;
+    const analysis = analysisMap[n.id];
     return {
       ...n,
-      rows: meta.rows ?? n.rows,
-      dimensions: meta.dimensions?.length ?? n.dimensions,
-      measures: meta.measures?.length ?? n.measures,
+      rows: meta?.rows ?? n.rows,
+      dimensions: meta?.dimensions?.length ?? n.dimensions,
+      measures: meta?.measures?.length ?? n.measures,
+      columns: analysis?.columns || [],
+      dimensionsList: meta?.dimensions || [],
     };
   });
 
@@ -500,7 +457,7 @@ export default function SchemaVisualizationPage() {
         >
           {[
             { id: 'schema', label: 'Schema Graph' },
-            { id: 'metrics', label: '📐 Metrics' },
+            { id: 'metrics', label: 'Metrics' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -598,290 +555,12 @@ export default function SchemaVisualizationPage() {
       </div>
       )}
 
-      {/* ── Query Engine panel ── */}
-      <QueryPanel
-        open={queryPanelOpen}
-        onToggle={() => setQueryPanelOpen(p => !p)}
-        queryText={queryText}
-        onQueryChange={setQueryText}
-        onSubmit={runQuery}
-        loading={queryLoading}
-        result={queryResult}
-        error={queryError}
-        inputRef={queryInputRef}
-      />
       </>
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
       `}</style>
     </div>
   );
 }
 
-// ─── Query Panel sub-component ────────────────────────────────────────────────
-function QueryPanel({ open, onToggle, queryText, onQueryChange, onSubmit, loading, result, error, inputRef }) {
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      onSubmit();
-    }
-  };
-
-  return (
-    <div
-      style={{
-        flexShrink: 0,
-        backgroundColor: '#FFFFFF',
-        borderTop: '1px solid #E5E7EB',
-        transition: 'max-height 0.25s ease',
-        maxHeight: open ? 520 : 44,
-        overflow: 'hidden',
-        display: 'flex',
-        flexDirection: 'column',
-      }}
-    >
-      {/* Toggle header */}
-      <button
-        onClick={onToggle}
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          padding: '0 20px',
-          height: 44,
-          width: '100%',
-          textAlign: 'left',
-          background: 'none',
-          border: 'none',
-          cursor: 'pointer',
-          borderBottom: open ? '1px solid #F3F4F6' : 'none',
-          flexShrink: 0,
-        }}
-      >
-        <span
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: '50%',
-            backgroundColor: '#2563EB',
-            flexShrink: 0,
-          }}
-        />
-        <span style={{ fontSize: 13, fontWeight: 600, color: '#111827', flex: 1 }}>
-          Ask a question about this schema
-        </span>
-        {open ? <ChevronDown size={15} color="#6B7280" /> : <ChevronUp size={15} color="#6B7280" />}
-      </button>
-
-      {/* Input row */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          padding: '10px 20px',
-          flexShrink: 0,
-        }}
-      >
-        <input
-          ref={inputRef}
-          value={queryText}
-          onChange={e => onQueryChange(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder="e.g. What is the average order value per city?"
-          disabled={loading}
-          style={{
-            flex: 1,
-            height: 36,
-            padding: '0 12px',
-            fontSize: 13,
-            border: '1px solid #D1D5DB',
-            borderRadius: 8,
-            outline: 'none',
-            color: '#111827',
-            backgroundColor: loading ? '#F9FAFB' : '#FFFFFF',
-          }}
-        />
-        <button
-          onClick={onSubmit}
-          disabled={loading || !queryText.trim()}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 6,
-            height: 36,
-            padding: '0 16px',
-            fontSize: 13,
-            fontWeight: 600,
-            color: '#FFFFFF',
-            backgroundColor: loading || !queryText.trim() ? '#93C5FD' : '#2563EB',
-            border: 'none',
-            borderRadius: 8,
-            cursor: loading || !queryText.trim() ? 'not-allowed' : 'pointer',
-            transition: 'background-color 0.15s',
-          }}
-        >
-          {loading ? <Loader2 size={14} style={{ animation: 'spin 0.8s linear infinite' }} /> : <Send size={14} />}
-          {loading ? 'Running…' : 'Ask'}
-        </button>
-      </div>
-
-      {/* Result area */}
-      {(result || error) && (
-        <div
-          style={{
-            flex: 1,
-            overflow: 'auto',
-            padding: '0 20px 16px',
-            animation: 'fadeIn 0.2s ease',
-          }}
-        >
-          {error && (
-            <div
-              style={{
-                padding: '10px 14px',
-                backgroundColor: '#FEF2F2',
-                border: '1px solid #FCA5A5',
-                borderRadius: 8,
-                fontSize: 13,
-                color: '#DC2626',
-              }}
-            >
-              {error}
-            </div>
-          )}
-
-          {result && !error && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {/* Meta badges */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span
-                  style={{
-                    padding: '2px 8px',
-                    borderRadius: 20,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    backgroundColor:
-                      result.result_type === 'table' ? '#EFF6FF' :
-                      result.result_type === 'value' ? '#F0FDF4' : '#F9FAFB',
-                    color:
-                      result.result_type === 'table' ? '#2563EB' :
-                      result.result_type === 'value' ? '#16A34A' : '#6B7280',
-                    border: '1px solid',
-                    borderColor:
-                      result.result_type === 'table' ? '#BFDBFE' :
-                      result.result_type === 'value' ? '#BBF7D0' : '#E5E7EB',
-                  }}
-                >
-                  {result.result_type}
-                </span>
-                {result.token_usage?.totalTokens > 0 && (
-                  <span style={{ fontSize: 11, color: '#9CA3AF' }}>
-                    {result.token_usage.totalTokens.toLocaleString()} tokens
-                  </span>
-                )}
-                {result.join_description && result.join_description !== 'single table — no join' && (
-                  <span style={{ fontSize: 11, color: '#9CA3AF' }}>· {result.join_description}</span>
-                )}
-              </div>
-
-              {/* Value result */}
-              {result.result_type === 'value' && result.data != null && (
-                <div
-                  style={{
-                    padding: '12px 20px',
-                    backgroundColor: '#F0FDF4',
-                    borderRadius: 10,
-                    fontSize: 28,
-                    fontWeight: 700,
-                    color: '#15803D',
-                    letterSpacing: '-0.5px',
-                  }}
-                >
-                  {typeof result.data === 'number'
-                    ? result.data.toLocaleString(undefined, { maximumFractionDigits: 4 })
-                    : result.data}
-                </div>
-              )}
-
-              {/* Table result */}
-              {result.result_type === 'table' && Array.isArray(result.data) && result.data.length > 0 && (
-                <div style={{ overflowX: 'auto', borderRadius: 8, border: '1px solid #E5E7EB' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                    <thead>
-                      <tr style={{ backgroundColor: '#F9FAFB' }}>
-                        {(result.columns || Object.keys(result.data[0])).map(col => (
-                          <th
-                            key={col}
-                            style={{
-                              padding: '7px 12px',
-                              textAlign: 'left',
-                              fontWeight: 600,
-                              color: '#374151',
-                              borderBottom: '1px solid #E5E7EB',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {col}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {result.data.slice(0, 50).map((row, i) => (
-                        <tr key={i} style={{ backgroundColor: i % 2 === 0 ? '#FFFFFF' : '#F9FAFB' }}>
-                          {(result.columns || Object.keys(result.data[0])).map(col => (
-                            <td
-                              key={col}
-                              style={{
-                                padding: '6px 12px',
-                                color: '#374151',
-                                borderBottom: '1px solid #F3F4F6',
-                                maxWidth: 220,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {row[col] === null || row[col] === undefined ? '—' : String(row[col])}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {result.data.length > 50 && (
-                    <p style={{ fontSize: 11, color: '#9CA3AF', padding: '6px 12px' }}>
-                      Showing 50 of {result.data.length} rows
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {/* Text / answer */}
-              {result.answer && (
-                <div
-                  style={{
-                    padding: '10px 14px',
-                    backgroundColor: '#F8FAFC',
-                    border: '1px solid #E5E7EB',
-                    borderRadius: 8,
-                    fontSize: 13,
-                    color: '#374151',
-                    lineHeight: 1.6,
-                    whiteSpace: 'pre-wrap',
-                  }}
-                >
-                  {result.answer}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}

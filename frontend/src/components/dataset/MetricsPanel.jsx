@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { v4 as uuidv4 } from 'uuid';
+import { Edit2, Trash2 } from 'lucide-react';
 import { useConfig } from '../../contexts/ConfigContext';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
@@ -139,22 +140,20 @@ function MetricCard({
     return (
       <div
         style={{
-          background: '#fff',
-          border: '1px solid #e5e7eb',
-          borderRadius: '10px',
-          padding: '14px 16px',
+          borderBottom: '1px solid #F3F4F6',
+          paddingBottom: 14,
+          marginBottom: 14,
           display: 'flex',
           flexDirection: 'column',
-          gap: '8px',
-          boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
+          gap: 6,
         }}
       >
-        {/* Top row: name + badges + actions */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        {/* Top row: name + format badge + badges + actions */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span
             style={{
               flex: 1,
-              fontSize: '14px',
+              fontSize: 14,
               fontWeight: 700,
               color: '#111827',
               overflow: 'hidden',
@@ -165,15 +164,16 @@ function MetricCard({
             {metric.name || 'Untitled Metric'}
           </span>
 
-          {/* Format type badge */}
+          {/* Format type badge — inline with name on the right */}
           <span
             style={{
-              fontSize: '10px',
-              fontWeight: 600,
-              padding: '2px 7px',
-              borderRadius: '10px',
-              background: '#f3f4f6',
-              color: '#374151',
+              fontSize: 11,
+              fontWeight: 500,
+              padding: '2px 8px',
+              borderRadius: 6,
+              background: '#F3F4F6',
+              color: '#6B7280',
+              border: '1px solid #E5E7EB',
               flexShrink: 0,
             }}
           >
@@ -188,71 +188,72 @@ function MetricCard({
             />
           )}
 
-          {/* Edit icon */}
+          {/* Ghost pencil edit */}
           <button
             onClick={() => setMode('edit')}
             title="Edit metric"
             style={{
+              display: 'flex',
+              alignItems: 'center',
+              padding: 4,
               background: 'none',
               border: 'none',
               cursor: 'pointer',
-              color: '#9ca3af',
-              padding: '2px 4px',
-              borderRadius: '4px',
-              lineHeight: 1,
-              fontSize: '13px',
-              display: 'flex',
-              alignItems: 'center',
+              color: '#9CA3AF',
+              borderRadius: 5,
+              opacity: 0.5,
+              transition: 'opacity 0.15s, color 0.15s',
             }}
+            onMouseOver={e => { e.currentTarget.style.opacity = '1'; e.currentTarget.style.color = '#2563EB'; }}
+            onMouseOut={e => { e.currentTarget.style.opacity = '0.5'; e.currentTarget.style.color = '#9CA3AF'; }}
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-            </svg>
+            <Edit2 size={13} />
           </button>
 
-          {/* Delete icon */}
+          {/* Trash delete */}
           <button
             onClick={onDelete}
             title="Delete metric"
             style={{
+              display: 'flex',
+              alignItems: 'center',
+              padding: 4,
               background: 'none',
               border: 'none',
               cursor: 'pointer',
-              color: '#9ca3af',
-              fontSize: '17px',
-              padding: '0 2px',
-              lineHeight: 1,
+              color: '#9CA3AF',
+              borderRadius: 5,
+              opacity: 0.5,
+              transition: 'opacity 0.15s, color 0.15s',
             }}
+            onMouseOver={e => { e.currentTarget.style.opacity = '1'; e.currentTarget.style.color = '#EF4444'; }}
+            onMouseOut={e => { e.currentTarget.style.opacity = '0.5'; e.currentTarget.style.color = '#9CA3AF'; }}
           >
-            ×
+            <Trash2 size={13} />
           </button>
         </div>
 
-        {/* Expression block */}
-        <div
+        {/* Expression — plain monospace text, no background or border */}
+        <p
           style={{
+            margin: 0,
             fontFamily: 'monospace',
-            fontSize: '13px',
-            color: '#1f2937',
-            background: '#f9fafb',
-            border: '1px solid #e5e7eb',
-            borderRadius: '7px',
-            padding: '8px 10px',
+            fontSize: 12,
+            color: '#374151',
             wordBreak: 'break-all',
-            minHeight: '36px',
+            lineHeight: 1.5,
           }}
         >
-          {metric.expression || <span style={{ color: '#d1d5db' }}>No expression defined</span>}
-        </div>
+          {metric.expression || <span style={{ color: '#D1D5DB', fontStyle: 'italic' }}>No expression defined</span>}
+        </p>
 
         {/* Description */}
         {metric.description && (
           <p
             style={{
               margin: 0,
-              fontSize: '12px',
-              color: '#6b7280',
+              fontSize: 12,
+              color: '#9CA3AF',
               lineHeight: 1.5,
             }}
           >
@@ -334,16 +335,21 @@ function MetricCard({
           onClick={onDelete}
           title="Delete metric"
           style={{
+            display: 'flex',
+            alignItems: 'center',
+            padding: 4,
             background: 'none',
             border: 'none',
             cursor: 'pointer',
-            color: '#9ca3af',
-            fontSize: '16px',
-            padding: '0 2px',
-            lineHeight: 1,
+            color: '#9CA3AF',
+            borderRadius: 5,
+            opacity: 0.5,
+            transition: 'opacity 0.15s, color 0.15s',
           }}
+          onMouseOver={e => { e.currentTarget.style.opacity = '1'; e.currentTarget.style.color = '#EF4444'; }}
+          onMouseOut={e => { e.currentTarget.style.opacity = '0.5'; e.currentTarget.style.color = '#9CA3AF'; }}
         >
-          ×
+          <Trash2 size={13} />
         </button>
       </div>
 

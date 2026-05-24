@@ -18,7 +18,7 @@ const TOOLBAR_ACTIONS = [
   },
   {
     id: 'query',
-    label: 'Query',
+    label: 'Ask Question',
     icon: MessageSquare,
     tooltip: 'Ask AI about this chart'
   },

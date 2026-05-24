@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { AlertCircle, RefreshCw, Check, Save, ChevronDown, ChevronUp } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { AlertCircle, RefreshCw, Check, Save, Edit2, X } from 'lucide-react';
 import ColumnTypeSelect from '../dataset/ColumnTypeSelect';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
@@ -76,8 +76,107 @@ function NotInSessionWarning({ onReCreate, isLegacyNoPreview }) {
   );
 }
 
+// ─── Section header with ghost edit / inline save-cancel ─────────────────────
+function SectionHeader({ label, isEditing, isDirty, saving, savedAt, onEdit, onSave, onCancel }) {
+  return (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginBottom: 8,
+      }}
+    >
+      <p
+        style={{
+          fontSize: 11,
+          fontWeight: 700,
+          color: '#6B7280',
+          textTransform: 'uppercase',
+          letterSpacing: '0.06em',
+        }}
+      >
+        {label}
+      </p>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        {savedAt ? (
+          <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#059669', fontWeight: 500 }}>
+            <Check size={12} />
+            Saved
+          </span>
+        ) : isEditing ? (
+          <>
+            <button
+              onClick={onCancel}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '3px 9px',
+                fontSize: 11,
+                fontWeight: 500,
+                color: '#6B7280',
+                backgroundColor: 'transparent',
+                border: '1px solid #E5E7EB',
+                borderRadius: 6,
+                cursor: 'pointer',
+              }}
+            >
+              <X size={10} />
+              Cancel
+            </button>
+            <button
+              onClick={onSave}
+              disabled={!isDirty || saving}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '3px 9px',
+                fontSize: 11,
+                fontWeight: 600,
+                color: isDirty ? '#FFFFFF' : '#9CA3AF',
+                backgroundColor: isDirty ? '#2563EB' : '#F3F4F6',
+                border: 'none',
+                borderRadius: 6,
+                cursor: isDirty ? 'pointer' : 'default',
+                transition: 'background-color 0.15s',
+              }}
+            >
+              <Save size={10} />
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+          </>
+        ) : (
+          <button
+            onClick={onEdit}
+            title="Edit"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              padding: 4,
+              color: '#9CA3AF',
+              backgroundColor: 'transparent',
+              border: 'none',
+              borderRadius: 5,
+              cursor: 'pointer',
+              opacity: 0.5,
+              transition: 'opacity 0.15s, color 0.15s',
+            }}
+            onMouseOver={e => { e.currentTarget.style.opacity = '1'; e.currentTarget.style.color = '#2563EB'; }}
+            onMouseOut={e => { e.currentTarget.style.opacity = '0.5'; e.currentTarget.style.color = '#9CA3AF'; }}
+          >
+            <Edit2 size={13} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ─── Column description row ───────────────────────────────────────────────────
-function ColumnRow({ col, editedDesc, onDescChange, colType, originalType, onTypeChange }) {
+function ColumnRow({ col, editedDesc, onDescChange, colType, originalType, onTypeChange, isEditing }) {
   return (
     <div
       style={{
@@ -108,26 +207,32 @@ function ColumnRow({ col, editedDesc, onDescChange, colType, originalType, onTyp
           </p>
         </div>
 
-        {/* Description input */}
+        {/* Description */}
         <div style={{ flex: 1 }}>
-          <input
-            type="text"
-            value={editedDesc ?? col.description ?? ''}
-            onChange={e => onDescChange(col.name, e.target.value)}
-            placeholder="Add description…"
-            style={{
-              width: '100%',
-              fontSize: 12,
-              color: '#374151',
-              border: '1px solid #E5E7EB',
-              borderRadius: 6,
-              padding: '4px 8px',
-              outline: 'none',
-              backgroundColor: '#FAFAFA',
-            }}
-            onFocus={e => { e.target.style.borderColor = '#2563EB'; e.target.style.backgroundColor = '#fff'; }}
-            onBlur={e => { e.target.style.borderColor = '#E5E7EB'; e.target.style.backgroundColor = '#FAFAFA'; }}
-          />
+          {isEditing ? (
+            <input
+              type="text"
+              value={editedDesc ?? col.description ?? ''}
+              onChange={e => onDescChange(col.name, e.target.value)}
+              placeholder="Add description…"
+              style={{
+                width: '100%',
+                fontSize: 12,
+                color: '#374151',
+                border: '1px solid #E5E7EB',
+                borderRadius: 6,
+                padding: '4px 8px',
+                outline: 'none',
+                backgroundColor: '#FAFAFA',
+              }}
+              onFocus={e => { e.target.style.borderColor = '#2563EB'; e.target.style.backgroundColor = '#fff'; }}
+              onBlur={e => { e.target.style.borderColor = '#E5E7EB'; e.target.style.backgroundColor = '#FAFAFA'; }}
+            />
+          ) : (
+            <span style={{ fontSize: 12, color: '#6B7280', lineHeight: 1.5 }}>
+              {editedDesc ?? col.description ?? <span style={{ color: '#D1D5DB', fontStyle: 'italic' }}>No description</span>}
+            </span>
+          )}
 
           {/* Sample values pill row */}
           {col.sample_values?.length > 0 && (
@@ -151,14 +256,32 @@ function ColumnRow({ col, editedDesc, onDescChange, colType, originalType, onTyp
           )}
         </div>
 
-        {/* Column type dropdown */}
+        {/* Column type — dropdown in edit mode, badge in read-only mode */}
         {colType !== undefined && (
-          <ColumnTypeSelect
-            value={colType}
-            original={originalType}
-            onChange={onTypeChange}
-            useInlineStyles
-          />
+          isEditing ? (
+            <ColumnTypeSelect
+              value={colType}
+              original={originalType}
+              onChange={onTypeChange}
+              useInlineStyles
+            />
+          ) : (
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 500,
+                color: colType === 'dimension' ? '#2563EB' : '#059669',
+                backgroundColor: colType === 'dimension' ? '#EFF6FF' : '#F0FDF4',
+                border: `1px solid ${colType === 'dimension' ? '#BFDBFE' : '#A7F3D0'}`,
+                borderRadius: 6,
+                padding: '3px 9px',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+              }}
+            >
+              {colType === 'dimension' ? 'Dimension' : 'Measure'}
+            </span>
+          )
         )}
       </div>
     </div>
@@ -375,29 +498,33 @@ function TablePreview({ tableData, meta, loading, error, onRefresh, previewReCre
 
 // ─── Main SchemaNodeDetail component ─────────────────────────────────────────
 export default function SchemaNodeDetail({
-  node,           // { id, label, nodeType: 'source'|'output', rows, dimensions, measures }
-  analysis,       // { dataset_summary, columns[] } | null
-  tableData,      // rows[] | null
-  tableMeta,      // { dimensions, measures, rows } | null
+  node,
+  analysis,
+  tableData,
+  tableMeta,
   previewLoading,
   previewError,
   onRefreshPreview,
   previewReCreateHref = '/library/schemas/new',
   onLibraryAnalysisSaved,
 }) {
-  const [summary, setSummary]             = useState('');
-  const [editedCols, setEditedCols]       = useState({});    // { colName: newDesc }
-  const [editedTypes, setEditedTypes]     = useState({});    // { colName: "dimension"|"measure" }
-  const [saving, setSaving]               = useState(false);
-  const [savedAt, setSavedAt]             = useState(null);  // timestamp of last save
-  const [colsExpanded, setColsExpanded]   = useState(true);
+  const [summary, setSummary]               = useState('');
+  const [editedCols, setEditedCols]         = useState({});
+  const [editedTypes, setEditedTypes]       = useState({});
+  const [saving, setSaving]                 = useState(false);
+  const [savedDescAt, setSavedDescAt]       = useState(null);
+  const [savedColsAt, setSavedColsAt]       = useState(null);
+  const [isEditingDesc, setIsEditingDesc]   = useState(false);
+  const [isEditingCols, setIsEditingCols]   = useState(false);
 
-  // Reset when node changes
   useEffect(() => {
     setSummary(analysis?.dataset_summary || '');
     setEditedCols({});
     setEditedTypes({});
-    setSavedAt(null);
+    setSavedDescAt(null);
+    setSavedColsAt(null);
+    setIsEditingDesc(false);
+    setIsEditingCols(false);
   }, [node?.id, analysis]);
 
   const handleColChange = useCallback((colName, value) => {
@@ -408,13 +535,22 @@ export default function SchemaNodeDetail({
     setEditedTypes(prev => ({ ...prev, [colName]: type }));
   }, []);
 
-  const isDirty = (
-    summary !== (analysis?.dataset_summary || '') ||
-    Object.keys(editedCols).length > 0 ||
-    Object.keys(editedTypes).length > 0
-  );
+  const isDirtyDesc = summary !== (analysis?.dataset_summary || '');
+  const isDirtyCols = Object.keys(editedCols).length > 0 || Object.keys(editedTypes).length > 0;
 
-  const handleSave = useCallback(async () => {
+  const handleCancelDesc = useCallback(() => {
+    setSummary(analysis?.dataset_summary || '');
+    setIsEditingDesc(false);
+  }, [analysis]);
+
+  const handleCancelCols = useCallback(() => {
+    setEditedCols({});
+    setEditedTypes({});
+    setIsEditingCols(false);
+  }, []);
+
+  // Unified save — persists all dirty state regardless of which section triggered it
+  const handleSave = useCallback(async (section) => {
     if (!node?.id) return;
     setSaving(true);
     try {
@@ -424,7 +560,6 @@ export default function SchemaNodeDetail({
         colDescs[c.name] = editedCols[c.name] ?? c.description ?? '';
       });
 
-      // Derive updated dimension/measure lists from tableMeta arrays + user edits.
       const metaDims = Array.isArray(tableMeta?.dimensions) ? tableMeta.dimensions : [];
       const updatedDims = baseCols
         .filter(c => (editedTypes[c.name] ?? (metaDims.includes(c.name) ? 'dimension' : 'measure')) === 'dimension')
@@ -462,10 +597,6 @@ export default function SchemaNodeDetail({
         });
         if (!putRes.ok) throw new Error(await putRes.text());
         onLibraryAnalysisSaved?.(snap.analysis);
-        setSavedAt(Date.now());
-        setEditedCols({});
-        setEditedTypes({});
-        setTimeout(() => setSavedAt(null), 3000);
       } else {
         await fetch(`${API}/save-dataset-metadata`, {
           method: 'POST',
@@ -477,17 +608,27 @@ export default function SchemaNodeDetail({
             ...(hasTypeEdits ? { dimensions: updatedDims, measures: updatedMsrs } : {}),
           }),
         });
-        setSavedAt(Date.now());
-        setEditedCols({});
-        setEditedTypes({});
-        setTimeout(() => setSavedAt(null), 3000);
+      }
+
+      // Reset all dirty state and show confirmation in the triggering section
+      setEditedCols({});
+      setEditedTypes({});
+      setIsEditingDesc(false);
+      setIsEditingCols(false);
+
+      if (section === 'desc') {
+        setSavedDescAt(Date.now());
+        setTimeout(() => setSavedDescAt(null), 3000);
+      } else {
+        setSavedColsAt(Date.now());
+        setTimeout(() => setSavedColsAt(null), 3000);
       }
     } catch (err) {
       console.error('Failed to save metadata:', err);
     } finally {
       setSaving(false);
     }
-  }, [node, summary, analysis, editedCols, editedTypes, onLibraryAnalysisSaved]);
+  }, [node, summary, analysis, editedCols, editedTypes, tableMeta, onLibraryAnalysisSaved]);
 
   if (!node) {
     return (
@@ -512,214 +653,110 @@ export default function SchemaNodeDetail({
     );
   }
 
-  const isOutput = node.nodeType === 'output';
   const columns = analysis?.columns || [];
 
   return (
     <div style={{ height: '100%', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-      {/* ── Header ── */}
-      <div
-        style={{
-          padding: '16px 20px',
-          borderBottom: '1px solid #F3F4F6',
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <p
-              style={{
-                fontSize: 16,
-                fontWeight: 700,
-                color: '#111827',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={node.label}
-            >
-              {node.label}
-            </p>
-            <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-              <StatChip
-                label={isOutput ? 'Flat Table' : 'Source CSV'}
-                color={isOutput ? 'purple' : 'blue'}
-              />
-              {node.rows != null && (
-                <StatChip label={`${node.rows.toLocaleString()} rows`} color="gray" />
-              )}
-              {isOutput && node.dimensions != null && (
-                <StatChip label={`${node.dimensions} dims`} color="blue" />
-              )}
-              {isOutput && node.measures != null && (
-                <StatChip label={`${node.measures} msrs`} color="green" />
-              )}
-            </div>
-          </div>
-
-          {/* Save button */}
-          {analysis && (
-            <div style={{ flexShrink: 0 }}>
-              {savedAt ? (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    fontSize: 12,
-                    color: '#059669',
-                    fontWeight: 500,
-                  }}
-                >
-                  <Check size={14} />
-                  Saved
-                </div>
-              ) : (
-                <button
-                  onClick={handleSave}
-                  disabled={!isDirty || saving}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '6px 12px',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    color: isDirty ? '#FFFFFF' : '#9CA3AF',
-                    backgroundColor: isDirty ? '#2563EB' : '#F3F4F6',
-                    border: 'none',
-                    borderRadius: 7,
-                    cursor: isDirty ? 'pointer' : 'default',
-                    transition: 'background-color 0.15s',
-                  }}
-                >
-                  <Save size={12} />
-                  {saving ? 'Saving…' : 'Save'}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* ── Scrollable body ── */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '16px 20px' }}>
 
-        {/* Table description */}
+        {/* ── Table Description ── */}
         <div style={{ marginBottom: 20 }}>
-          <p
-            style={{
-              fontSize: 11,
-              fontWeight: 700,
-              color: '#6B7280',
-              textTransform: 'uppercase',
-              letterSpacing: '0.06em',
-              marginBottom: 8,
-            }}
-          >
-            Table Description
-          </p>
+          <SectionHeader
+            label="Table Description"
+            isEditing={isEditingDesc}
+            isDirty={isDirtyDesc}
+            saving={saving}
+            savedAt={savedDescAt}
+            onEdit={() => setIsEditingDesc(true)}
+            onSave={() => handleSave('desc')}
+            onCancel={handleCancelDesc}
+          />
           {analysis ? (
-            <textarea
-              value={summary}
-              onChange={e => setSummary(e.target.value)}
-              placeholder="Add a description of this table…"
-              rows={3}
-              style={{
-                width: '100%',
-                fontSize: 13,
-                color: '#374151',
-                border: '1px solid #E5E7EB',
-                borderRadius: 8,
-                padding: '8px 10px',
-                outline: 'none',
-                resize: 'vertical',
-                lineHeight: 1.5,
-                backgroundColor: '#FAFAFA',
-                boxSizing: 'border-box',
-              }}
-              onFocus={e => {
-                e.target.style.borderColor = '#2563EB';
-                e.target.style.backgroundColor = '#fff';
-              }}
-              onBlur={e => {
-                e.target.style.borderColor = '#E5E7EB';
-                e.target.style.backgroundColor = '#FAFAFA';
-              }}
-            />
+            isEditingDesc ? (
+              <textarea
+                value={summary}
+                onChange={e => setSummary(e.target.value)}
+                placeholder="Add a description of this table…"
+                rows={3}
+                style={{
+                  width: '100%',
+                  fontSize: 13,
+                  color: '#374151',
+                  border: '1px solid #E5E7EB',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  outline: 'none',
+                  resize: 'vertical',
+                  lineHeight: 1.5,
+                  backgroundColor: '#FAFAFA',
+                  boxSizing: 'border-box',
+                }}
+                onFocus={e => {
+                  e.target.style.borderColor = '#2563EB';
+                  e.target.style.backgroundColor = '#fff';
+                }}
+                onBlur={e => {
+                  e.target.style.borderColor = '#E5E7EB';
+                  e.target.style.backgroundColor = '#FAFAFA';
+                }}
+              />
+            ) : (
+              <p
+                style={{
+                  fontSize: 13,
+                  color: summary ? '#374151' : '#9CA3AF',
+                  lineHeight: 1.6,
+                  fontStyle: summary ? 'normal' : 'italic',
+                }}
+              >
+                {summary || 'No description added.'}
+              </p>
+            )
           ) : (
-            <div
-              style={{
-                fontSize: 12,
-                color: '#9CA3AF',
-                backgroundColor: '#F9FAFB',
-                borderRadius: 8,
-                border: '1px solid #F3F4F6',
-                padding: '10px 12px',
-              }}
-            >
+            <p style={{ fontSize: 12, color: '#9CA3AF', fontStyle: 'italic' }}>
               Run AI Analysis in the workflow to generate a description.
-            </div>
+            </p>
           )}
         </div>
 
-        {/* Column descriptions */}
+        {/* ── Column Descriptions ── */}
         {columns.length > 0 && (
-          <div style={{ marginBottom: 20 }}>
-            <button
-              onClick={() => setColsExpanded(v => !v)}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                fontSize: 11,
-                fontWeight: 700,
-                color: '#6B7280',
-                textTransform: 'uppercase',
-                letterSpacing: '0.06em',
-                background: 'none',
-                border: 'none',
-                cursor: 'pointer',
-                padding: 0,
-                marginBottom: 10,
-                width: '100%',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span>Column Descriptions ({columns.length})</span>
-              {colsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-            </button>
+          <div style={{ marginBottom: 20, borderTop: '1px solid #F3F4F6', paddingTop: 16 }}>
+            <SectionHeader
+              label={`Column Descriptions (${columns.length})`}
+              isEditing={isEditingCols}
+              isDirty={isDirtyCols}
+              saving={saving}
+              savedAt={savedColsAt}
+              onEdit={() => setIsEditingCols(true)}
+              onSave={() => handleSave('cols')}
+              onCancel={handleCancelCols}
+            />
 
-            {colsExpanded && (
-              <div>
-                {columns.map(col => {
-                  const metaDimsArr = Array.isArray(tableMeta?.dimensions) ? tableMeta.dimensions : [];
-                  const defaultType = metaDimsArr.includes(col.name) ? 'dimension' : 'measure';
-                  const colType = editedTypes[col.name] ?? defaultType;
-                  return (
-                    <ColumnRow
-                      key={col.name}
-                      col={col}
-                      editedDesc={editedCols[col.name]}
-                      onDescChange={handleColChange}
-                      colType={colType}
-                      originalType={defaultType}
-                      onTypeChange={(type) => handleTypeChange(col.name, type)}
-                    />
-                  );
-                })}
-              </div>
-            )}
+            <div style={{ maxHeight: 322, overflowY: 'auto', paddingRight: 4 }}>
+              {columns.map(col => {
+                const metaDimsArr = Array.isArray(tableMeta?.dimensions) ? tableMeta.dimensions : [];
+                const defaultType = metaDimsArr.includes(col.name) ? 'dimension' : 'measure';
+                const colType = editedTypes[col.name] ?? defaultType;
+                return (
+                  <ColumnRow
+                    key={col.name}
+                    col={col}
+                    editedDesc={editedCols[col.name]}
+                    onDescChange={handleColChange}
+                    colType={colType}
+                    originalType={defaultType}
+                    onTypeChange={(type) => handleTypeChange(col.name, type)}
+                    isEditing={isEditingCols}
+                  />
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {/* Table preview */}
-        <div
-          style={{
-            borderTop: columns.length > 0 ? '1px solid #F3F4F6' : 'none',
-            paddingTop: columns.length > 0 ? 16 : 0,
-          }}
-        >
+        {/* ── Table Preview ── */}
+        <div style={{ borderTop: '1px solid #F3F4F6', paddingTop: 16 }}>
           <TablePreview
             tableData={tableData}
             meta={tableMeta}
@@ -729,6 +766,7 @@ export default function SchemaNodeDetail({
             previewReCreateHref={previewReCreateHref}
           />
         </div>
+
       </div>
     </div>
   );
