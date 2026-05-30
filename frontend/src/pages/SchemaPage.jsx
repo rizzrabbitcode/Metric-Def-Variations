@@ -78,16 +78,20 @@ export default function SchemaPage() {
           uploadedAt: new Date().toISOString(),
         });
       }
-      setDatasets(prev => [...prev.filter(d => !d.isMerged), ...uploaded]);
-      if (uploaded.length > 0 && !datasets.find(d => !d.isMerged)) {
-        setActiveDatasetId(uploaded[0].id);
+      setDatasets(prev => {
+        const existing = prev.filter(d => !d.isMerged);
+        const newNames = new Set(uploaded.map(u => u.filename));
+        return [...existing.filter(d => !newNames.has(d.filename)), ...uploaded];
+      });
+      if (uploaded.length > 0) {
+        setActiveDatasetId(uploaded[uploaded.length - 1].id);
       }
     } catch (err) {
       setUploadError(err.message);
     } finally {
       setUploading(false);
     }
-  }, [datasets, setDatasets, setActiveDatasetId]);
+  }, [setDatasets, setActiveDatasetId]);
 
   const handleFileChange = (e) => {
     const files = Array.from(e.target.files || []);

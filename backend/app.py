@@ -13,12 +13,23 @@ import ast
 import operator
 import json
 import os
+import sys
 import shutil
 import asyncio
 import requests
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
+
+# Windows consoles often use cp1252; reconfigure so startup logs with emoji don't crash import.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 from gemini_llm import GeminiDataFormulator, build_merged_dataset, find_primary_dataset
+from metric_validator import validate_metric_expression, find_similar_metrics
+from metric_evaluator import preview_metric_pandas, preview_metric_duckdb
 from supabase import create_client, Client
 import idp_connector
 import tier2_engine
@@ -1051,6 +1062,9 @@ async def auto_generate_schema_metrics(schema_id: str, request: Request):
     model_name = body.get("model") or "gemini-2.5-flash"
     gemma_model = body.get("gemma_model") or ""
     description = body.get("description") or ""
+    regenerate = body.get("regenerate") or False
+    current_name = body.get("current_name") or ""
+    current_expression = body.get("current_expression") or ""
 
     rec = _get_schema_record(schema_id)
     if not rec:
@@ -1095,6 +1109,9 @@ async def auto_generate_schema_metrics(schema_id: str, request: Request):
         dataset_summary=str(dataset_summary),
         columns=columns,
         description=description,
+        regenerate=regenerate,
+        current_name=current_name,
+        current_expression=current_expression,
     )
     metrics = result.get("metrics") or []
 
@@ -1111,6 +1128,149 @@ async def auto_generate_schema_metrics(schema_id: str, request: Request):
         "metrics": metrics,
         "token_usage": result.get("token_usage", {}),
     }
+
+
+def _schema_columns(schema_id: str, dataset_id: Optional[str] = None) -> List[dict]:
+    """Resolve column metadata for a schema from live session or library snapshot."""
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        return []
+    snap = rec.get("library_snapshot") or {}
+    source_fn = snap.get("source_filename", "")
+
+    if dataset_id and dataset_id in DATASET_METADATA:
+        return DATASET_METADATA[dataset_id].get("columns") or []
+
+    for did, meta in DATASET_METADATA.items():
+        fname = meta.get("filename") or meta.get("dataset_name") or ""
+        if _norm_upload_filename(fname) == _norm_upload_filename(source_fn):
+            return meta.get("columns") or []
+
+    analysis = snap.get("analysis") or {}
+    return analysis.get("columns") or []
+
+
+def _resolve_session_dataset_id(schema_id: str, dataset_id: Optional[str] = None) -> Optional[str]:
+    if dataset_id and (dataset_id in DATASETS or dataset_id in DUCKDB_STORES):
+        return dataset_id
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        return None
+    snap = rec.get("library_snapshot") or {}
+    source_fn = snap.get("source_filename", "")
+    for did, meta in DATASET_METADATA.items():
+        fname = meta.get("filename") or meta.get("dataset_name") or ""
+        if _norm_upload_filename(fname) == _norm_upload_filename(source_fn):
+            if did in DATASETS or did in DUCKDB_STORES:
+                return did
+    return None
+
+
+@app.post("/schemas/{schema_id}/metrics/validate")
+async def validate_schema_metric(schema_id: str, request: Request):
+    """Validate a SUM(col) metric expression against schema column metadata."""
+    body = await request.json()
+    expression = body.get("expression", "")
+    dataset_id = body.get("dataset_id")
+    existing_metrics = body.get("existing_metrics") or []
+
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schema not found")
+
+    columns = _schema_columns(schema_id, dataset_id)
+    if not columns:
+        raise HTTPException(status_code=400, detail="No column metadata available.")
+
+    snap = rec.get("library_snapshot") or {}
+    saved_metrics = snap.get("metrics") or []
+    all_existing = saved_metrics + [m for m in existing_metrics if m.get("id")]
+
+    result = validate_metric_expression(expression, columns, all_existing)
+    return result
+
+
+@app.post("/schemas/{schema_id}/metrics/similar")
+async def similar_schema_metrics(schema_id: str, request: Request):
+    """Find metrics similar to a candidate name/expression."""
+    body = await request.json()
+    name = body.get("name", "")
+    expression = body.get("expression", "")
+    exclude_id = body.get("exclude_id")
+
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schema not found")
+
+    snap = rec.get("library_snapshot") or {}
+    metrics = snap.get("metrics") or []
+    if exclude_id:
+        metrics = [m for m in metrics if m.get("id") != exclude_id]
+
+    similar = find_similar_metrics(name, expression, metrics)
+    return {"similar": similar}
+
+
+@app.post("/schemas/{schema_id}/metrics/preview")
+async def preview_schema_metric(schema_id: str, request: Request):
+    """Evaluate a metric expression and return preview data."""
+    body = await request.json()
+    expression = body.get("expression", "")
+    dataset_id = body.get("dataset_id")
+    filters = body.get("filters")
+    time_grain = body.get("time_grain")
+    breakdown_dimension = body.get("breakdown_dimension")
+    fmt = body.get("format", "number")
+
+    rec = _get_schema_record(schema_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Schema not found")
+
+    columns = _schema_columns(schema_id, dataset_id)
+    resolved_did = _resolve_session_dataset_id(schema_id, dataset_id)
+
+    if not resolved_did:
+        return {
+            "sample_value": None,
+            "formatted_value": "—",
+            "trend": [],
+            "breakdown": [],
+            "underlying_rows": [],
+            "error": "Connect dataset to session for live preview.",
+        }
+
+    if resolved_did in DUCKDB_STORES:
+        result = preview_metric_duckdb(
+            resolved_did,
+            expression,
+            DUCKDB_STORES,
+            columns,
+            filters=filters,
+            time_grain=time_grain,
+            breakdown_dimension=breakdown_dimension,
+            fmt=fmt,
+        )
+    elif resolved_did in DATASETS:
+        result = preview_metric_pandas(
+            DATASETS[resolved_did],
+            expression,
+            columns,
+            filters=filters,
+            time_grain=time_grain,
+            breakdown_dimension=breakdown_dimension,
+            fmt=fmt,
+        )
+    else:
+        result = {
+            "sample_value": None,
+            "formatted_value": "—",
+            "trend": [],
+            "breakdown": [],
+            "underlying_rows": [],
+            "error": "Dataset not available in session.",
+        }
+
+    return result
 
 
 @app.post("/schemas/{schema_id}/connect")

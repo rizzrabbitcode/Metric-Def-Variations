@@ -1,10 +1,14 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, Suspense } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, AlertCircle } from 'lucide-react';
 import SchemaGraph from '../components/schema/SchemaGraph';
 import SchemaNodeDetail from '../components/schema/SchemaNodeDetail';
 import MetricsPanel from '../components/dataset/MetricsPanel';
 import { useConfig } from '../contexts/ConfigContext';
+
+const MetricsDefinitionWorkspace = React.lazy(
+  () => import('../components/metrics/MetricsDefinitionWorkspace')
+);
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
 
@@ -458,6 +462,7 @@ export default function SchemaVisualizationPage() {
           {[
             { id: 'schema', label: 'Schema Graph' },
             { id: 'metrics', label: 'Metrics' },
+            { id: 'metrics2', label: 'Metrics 2' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -492,6 +497,28 @@ export default function SchemaVisualizationPage() {
               []
             }
           />
+        </div>
+      )}
+
+      {/* ── Metrics 2 tab content ── */}
+      {activeTab === 'metrics2' && Number(schema?.file_count) === 1 && (
+        <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          <Suspense fallback={
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#6B7280', fontSize: 14 }}>
+              Loading Metrics 2…
+            </div>
+          }>
+            <MetricsDefinitionWorkspace
+              schemaId={schemaId}
+              datasetId={schema?.merged_dataset_id || null}
+              columns={
+                Object.values(analysisMap)[0]?.columns ||
+                schema?.library_snapshot?.analysis?.columns ||
+                []
+              }
+              sourceTable={schema?.library_snapshot?.source_filename || ''}
+            />
+          </Suspense>
         </div>
       )}
 

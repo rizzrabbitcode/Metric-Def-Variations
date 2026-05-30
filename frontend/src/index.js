@@ -10,18 +10,26 @@ import { ConfigProvider } from './contexts/ConfigContext';
 import { DatasetProvider } from './contexts/DatasetContext';
 
 const root = ReactDOM.createRoot(document.getElementById('root'));
+
+const app = (  <AuthProvider>
+    <SessionTrackingProvider>
+      <ConfigProvider>
+        <DatasetProvider>
+          <RouterProvider router={router} />
+        </DatasetProvider>
+      </ConfigProvider>
+    </SessionTrackingProvider>
+  </AuthProvider>
+);
+
 root.render(
   <React.StrictMode>
-    <GoogleOAuthProvider clientId={process.env.REACT_APP_GOOGLE_CLIENT_ID}>
-      <AuthProvider>
-        <SessionTrackingProvider>
-          <ConfigProvider>
-            <DatasetProvider>
-              <RouterProvider router={router} />
-            </DatasetProvider>
-          </ConfigProvider>
-        </SessionTrackingProvider>
-      </AuthProvider>
-    </GoogleOAuthProvider>
+    {process.env.REACT_APP_GOOGLE_CLIENT_ID ? (
+      <GoogleOAuthProvider clientId={process.env.REACT_APP_GOOGLE_CLIENT_ID}>
+        {app}
+      </GoogleOAuthProvider>
+    ) : (
+      app
+    )}
   </React.StrictMode>
 );

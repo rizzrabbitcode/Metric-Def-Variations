@@ -1,12 +1,20 @@
 import React from 'react';
 import { GoogleLogin } from '@react-oauth/google';
 import { jwtDecode } from 'jwt-decode';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 
 const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+const GOOGLE_CLIENT_ID = process.env.REACT_APP_GOOGLE_CLIENT_ID;
 
 const LoginPage = () => {
-  const { login } = useAuth();
+  const { login, loginAsGuest } = useAuth();
+  const navigate = useNavigate();
+
+  const handleGuestLogin = () => {
+    loginAsGuest();
+    navigate('/canvases', { replace: true });
+  };
 
   const handleGoogleSuccess = async (credentialResponse) => {
     try {
@@ -46,6 +54,7 @@ const LoginPage = () => {
       
       login(userData);
       console.log('✅ Login successful:', userData.email);
+      navigate('/canvases', { replace: true });
     } catch (error) {
       console.error('Failed to decode token:', error);
     }
@@ -73,6 +82,26 @@ const LoginPage = () => {
           </p>
         </div>
 
+        {/* Guest access — full app without Google sign-in */}
+        <button
+          type="button"
+          onClick={handleGuestLogin}
+          className="w-full mb-4 py-3 px-4 rounded-full text-sm font-semibold transition-colors"
+          style={{
+            backgroundColor: '#111827',
+            color: '#FFFFFF',
+            border: 'none',
+            cursor: 'pointer',
+          }}
+          onMouseOver={e => { e.currentTarget.style.backgroundColor = '#1F2937'; }}
+          onMouseOut={e => { e.currentTarget.style.backgroundColor = '#111827'; }}
+        >
+          Continue as Guest
+        </button>
+        <p className="text-center text-xs text-[#9CA3AF] mb-4">
+          Full access — canvases, data library, and AI features. No Google account required.
+        </p>
+
         {/* Divider */}
         <div className="relative my-6">
           <div className="absolute inset-0 flex items-center">
@@ -80,23 +109,29 @@ const LoginPage = () => {
           </div>
           <div className="relative flex justify-center text-sm">
             <span className="px-4 text-[#9CA3AF] bg-white">
-              Continue With
+              Or sign in with Google
             </span>
           </div>
         </div>
 
         {/* Google Sign-In Button */}
-        <div className="flex justify-center">
-          <GoogleLogin
-            onSuccess={handleGoogleSuccess}
-            onError={handleGoogleError}
-            theme="outline"
-            size="large"
-            shape="pill"
-            text="signin_with"
-            logo_alignment="left"
-          />
-        </div>
+        {GOOGLE_CLIENT_ID ? (
+          <div className="flex justify-center">
+            <GoogleLogin
+              onSuccess={handleGoogleSuccess}
+              onError={handleGoogleError}
+              theme="outline"
+              size="large"
+              shape="pill"
+              text="signin_with"
+              logo_alignment="left"
+            />
+          </div>
+        ) : (
+          <p className="text-center text-xs text-[#9CA3AF]">
+            Google sign-in is not configured for this environment.
+          </p>
+        )}
       </div>
     </div>
   );

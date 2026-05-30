@@ -4276,6 +4276,9 @@ Rules:
         dataset_summary: str,
         columns: list,
         description: str = "",
+        regenerate: bool = False,
+        current_name: str = "",
+        current_expression: str = "",
     ) -> dict:
         """
         Semantic Layer v2 — Metric Extraction (Gemma-routed).
@@ -4321,11 +4324,16 @@ Rules:
 
         summary_block = f"\nDataset purpose: {dataset_summary}" if dataset_summary else ""
 
-        if description:
-            task_line = f'The user wants exactly 1 metric described as: "{description}". Produce only that metric as a JSON array with exactly 1 element.'
+        if regenerate and description:
+            task_line = f'Refine this metric based on: "{description}". Current name: "{current_name}". Current expression: "{current_expression}". Produce exactly 1 improved metric.'
             count_rule = "1. Output ONLY a raw JSON array with exactly 1 object — no markdown fences, no explanation, no extra text."
-            example_note = f'\nThe metric must directly correspond to: "{description}"'
-            operation_label = "Single Metric Generation"
+            example_note = f'\nImprove upon the current definition while addressing: "{description}"'
+            operation_label = "Metric Regeneration"
+        elif description:
+            task_line = f'The user wants metric(s) described as: "{description}". Return 1–N metrics as appropriate (1 for a single KPI, multiple if the description implies several).'
+            count_rule = "1. Output ONLY a raw JSON array — no markdown fences, no explanation, no extra text."
+            example_note = f'\nThe metric(s) must correspond to: "{description}"'
+            operation_label = "Metric Generation"
         else:
             task_line = "Given column metadata for a dataset, produce 3-6 meaningful business metric definitions."
             count_rule = "1. Output ONLY a raw JSON array — no markdown fences, no explanation, no extra text."
@@ -4345,13 +4353,14 @@ Rules:
 3. Combine aggregates with arithmetic when needed: (SUM(a) + SUM(b)) / SUM(c)
 4. Only use column names that appear in the list above.
 5. "format" must be one of: number, currency, percentage, decimal.
-6. Focus on metrics a business user would actually track (KPIs, rates, totals).
-7. Do not define trivial metrics like SUM(id).{example_note}
+6. Include "aggregation" (sum|avg|count|min|max|custom), "time_grain" (day|week|month|quarter|year|null), and "filters" (array of {{field, operator, value}} or []).
+7. Focus on metrics a business user would actually track (KPIs, rates, totals).
+8. Do not define trivial metrics like SUM(id).{example_note}
 
 Example output:
 [
-  {{"name": "Engagement Rate", "expression": "(SUM(likes) + SUM(comments)) / SUM(reach)", "description": "Total interactions per reach impression", "format": "percentage"}},
-  {{"name": "Total Reach", "expression": "SUM(reach)", "description": "Sum of all post impressions", "format": "number"}}
+  {{"name": "Monthly Recurring Revenue", "expression": "SUM(subscription_amount)", "description": "Total active subscription revenue", "format": "currency", "aggregation": "sum", "time_grain": "month", "filters": [{{"field": "status", "operator": "=", "value": "Active"}}]}},
+  {{"name": "Engagement Rate", "expression": "(SUM(likes) + SUM(comments)) / SUM(reach)", "description": "Total interactions per reach impression", "format": "percentage", "aggregation": "custom", "time_grain": null, "filters": []}}
 ]
 
 Output the JSON array now:"""
@@ -4379,7 +4388,11 @@ Output the JSON array now:"""
                     "expression": m["expression"],
                     "description": m.get("description", ""),
                     "format": m.get("format", "number"),
+                    "aggregation": m.get("aggregation", "custom"),
+                    "time_grain": m.get("time_grain"),
+                    "filters": m.get("filters") or [],
                     "source": "ai",
+                    "accepted": False,
                 })
             print(f"✅ Metric extraction: {len(metrics)} metrics generated for '{dataset_name}'" + (f" (description: \"{description}\")" if description else ""))
             return {"metrics": metrics, "token_usage": token_usage}

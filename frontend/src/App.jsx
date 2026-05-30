@@ -1827,6 +1827,7 @@ function ChartActionsPanel({
 }) {
   // Session tracking for AI feature usage
   const { trackAIUsed, trackAIInsight, trackTokens } = useSessionTracking();
+  const { gemmaModel } = useConfig();
   
   // AI state
   const [aiQuery, setAiQuery] = useState('');

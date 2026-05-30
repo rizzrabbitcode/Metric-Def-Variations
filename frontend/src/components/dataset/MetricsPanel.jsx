@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { v4 as uuidv4 } from 'uuid';
 import { Edit2, Trash2 } from 'lucide-react';
 import { useConfig } from '../../contexts/ConfigContext';
 
@@ -559,7 +558,7 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
   const handleAddManual = () => {
     setMetrics((prev) => [
       {
-        id: uuidv4(),
+        id: crypto.randomUUID(),
         name: 'New Metric',
         expression: '',
         description: '',
@@ -588,7 +587,7 @@ export default function MetricsPanel({ schemaId, datasetId, columns = [] }) {
       });
       const data = await res.json();
       if (res.ok && data.metrics?.length > 0) {
-        const first = { ...data.metrics[0], id: uuidv4(), isNew: true };
+        const first = { ...data.metrics[0], id: crypto.randomUUID(), isNew: true };
         setMetrics((prev) => [first, ...prev]);
         showToast(`Added "${first.name}"`);
         if (data.token_usage) updateTokenUsage(data.token_usage);

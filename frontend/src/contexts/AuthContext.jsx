@@ -4,6 +4,27 @@ const API = process.env.REACT_APP_API_URL || 'http://localhost:8000';
 
 const AuthContext = createContext(null);
 
+const GUEST_ID_KEY = 'dfuse_guest_id';
+
+function getOrCreateGuestId() {
+  let id = localStorage.getItem(GUEST_ID_KEY);
+  if (!id) {
+    id = `guest-${crypto.randomUUID()}`;
+    localStorage.setItem(GUEST_ID_KEY, id);
+  }
+  return id;
+}
+
+export function createGuestUser() {
+  return {
+    id: getOrCreateGuestId(),
+    email: 'guest@local.dfuse',
+    name: 'Guest',
+    picture: null,
+    isGuest: true,
+  };
+}
+
 export const useAuth = () => {
   const context = useContext(AuthContext);
   if (!context) {
@@ -35,6 +56,12 @@ export const AuthProvider = ({ children }) => {
     localStorage.setItem('dfuse_user', JSON.stringify(userData));
   };
 
+  const loginAsGuest = () => {
+    const guest = createGuestUser();
+    login(guest);
+    return guest;
+  };
+
   const logout = async () => {
     // Notify backend of logout (don't block if this fails)
     if (user) {
@@ -63,6 +90,7 @@ export const AuthProvider = ({ children }) => {
     isLoading,
     isAuthenticated: !!user,
     login,
+    loginAsGuest,
     logout,
   };
 
